@@ -558,3 +558,145 @@ class TestCliAuthorityUnit:
         d = evaluate_cli_authority("docker", ["run", "nginx"], c)
         assert d.decision == "escalate"
         assert d.rule_id == "cli-004"
+
+
+# =============================================================================
+# 11. SHELL INJECTION PROTECTION (os.system)
+# =============================================================================
+
+class TestShellInjectionProtection:
+    """Verify shell pipeline detection and blocking in os.system."""
+
+    def test_os_system_shell_injection_blocked(self, patched):
+        """Shell pipeline with blocked command is caught even when first command is allowed."""
+        # echo is allowed, rm is blocked — but strict mode blocks ALL pipelines
+        with pytest.raises(FileNotFoundError):
+            os.system("echo hello; rm -rf /")
+
+    def test_os_system_shell_pipe_blocked(self, patched):
+        """Pipe operator detected and blocked in strict mode."""
+        with pytest.raises(FileNotFoundError):
+            os.system("echo hello | rm -rf /")
+
+    def test_os_system_shell_and_operator_blocked(self, patched):
+        """&& operator detected and blocked in strict mode."""
+        with pytest.raises(FileNotFoundError):
+            os.system("echo hello && rm -rf /")
+
+    def test_os_system_backtick_blocked(self, patched):
+        """Backtick substitution detected and blocked in strict mode."""
+        with pytest.raises(FileNotFoundError):
+            os.system("echo `rm -rf /`")
+
+    def test_os_system_subshell_blocked(self, patched):
+        """$() substitution detected and blocked in strict mode."""
+        with pytest.raises(FileNotFoundError):
+            os.system("echo $(rm -rf /)")
+
+    def test_os_system_strict_mode_blocks_all_shell_operators(self, patched):
+        """In strict mode, shell operators are blocked even for all-allowed commands."""
+        # Both commands would be allowed individually, but strict mode
+        # blanket-blocks any shell pipeline
+        with pytest.raises(FileNotFoundError):
+            os.system("echo hello; echo world")
+
+    def test_os_system_strict_mode_blocks_unlisted_in_pipeline(self, patched):
+        """In strict mode, even an unlisted binary in a pipeline is blocked."""
+        with pytest.raises(FileNotFoundError):
+            os.system("echo hello; some_unlisted_binary")
+
+    def test_os_system_allowed_pipeline_permissive(self, patched_permissive):
+        """Pipeline of all-allowed commands passes in permissive mode."""
+        # In permissive mode, each sub-command is evaluated individually.
+        # echo is not blocked in the permissive constitution.
+        result = os.system("echo hello; echo world")
+        assert result == 0
+
+    def test_os_system_blocked_pipeline_permissive(self, sink):
+        """Pipeline with blocked command halts in permissive enforce mode."""
+        patch_subprocess(
+            constitution_path=CLI_PERMISSIVE_CONSTITUTION,
+            sink=sink,
+            agent_id="test-agent",
+            mode="enforce",
+        )
+        # rm is cannot_execute in the permissive constitution
+        with pytest.raises(FileNotFoundError):
+            os.system("echo hello; rm -rf /")
+
+    def test_os_system_pipeline_receipt_has_shell_flag(self, patched):
+        """Receipt for blocked pipeline includes shell_pipeline_blocked extension."""
+        with pytest.raises(FileNotFoundError):
+            os.system("echo hello; rm -rf /")
+        receipt = patched.last
+        exts = receipt["extensions"]["com.sanna.interceptor"]
+        assert exts.get("shell_pipeline_blocked") is True
+
+    def test_os_system_simple_command_still_works(self, patched):
+        """Simple commands without shell operators still work normally."""
+        result = os.system("echo hello")
+        assert result == 0
+        assert patched.count == 1
+
+
+# =============================================================================
+# 12. OUTPUT TRUNCATION FOR HASHING
+# =============================================================================
+
+class TestOutputTruncation:
+    """Verify large output is truncated for hashing but returned in full."""
+
+    def test_large_stdout_truncated_for_hash(self, sink):
+        """Large stdout is truncated before hashing but full output returned."""
+        patch_subprocess(
+            constitution_path=CLI_PERMISSIVE_CONSTITUTION,
+            sink=sink,
+            agent_id="test-agent",
+            mode="enforce",
+            max_output_size=100,
+        )
+        result = subprocess.run(
+            ["python3", "-c", "print('x' * 10000)"],
+            capture_output=True,
+            text=True,
+        )
+        # Full output returned to caller
+        assert len(result.stdout.strip()) == 10000
+        # Receipt was stored
+        assert sink.count == 1
+
+    def test_truncation_does_not_affect_small_output(self, sink):
+        """Small output is not truncated."""
+        patch_subprocess(
+            constitution_path=CLI_PERMISSIVE_CONSTITUTION,
+            sink=sink,
+            agent_id="test-agent",
+            mode="enforce",
+            max_output_size=100000,
+        )
+        result = subprocess.run(
+            ["echo", "hello"],
+            capture_output=True,
+            text=True,
+        )
+        assert "hello" in result.stdout
+        assert sink.count == 1
+
+    def test_max_output_size_parameter(self, sink):
+        """max_output_size parameter is accepted and stored."""
+        patch_subprocess(
+            constitution_path=CLI_PERMISSIVE_CONSTITUTION,
+            sink=sink,
+            agent_id="test-agent",
+            mode="enforce",
+            max_output_size=500,
+        )
+        # Run a command that produces output larger than 500 bytes
+        result = subprocess.run(
+            ["python3", "-c", "print('A' * 1000)"],
+            capture_output=True,
+            text=True,
+        )
+        # Full output returned to caller
+        assert len(result.stdout.strip()) == 1000
+        assert sink.count == 1

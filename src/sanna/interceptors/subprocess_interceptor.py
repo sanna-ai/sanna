@@ -17,6 +17,8 @@ from __future__ import annotations
 import errno
 import logging
 import os
+import re
+import shlex
 import subprocess
 import uuid
 from dataclasses import asdict
@@ -46,6 +48,12 @@ logger = logging.getLogger("sanna.interceptor.subprocess")
 _state: dict = {}
 _originals: dict = {}
 _patched: bool = False
+
+# Shell operators that indicate compound commands in os.system
+SHELL_OPERATORS = re.compile(r'[;|&`]|\$\(')
+
+# Default max output size for hashing (10 MB)
+MAX_OUTPUT_SIZE = 10 * 1024 * 1024
 
 
 class _restore_originals:
@@ -88,6 +96,7 @@ def patch_subprocess(
     content_mode: Optional[str] = None,
     workflow_id: Optional[str] = None,
     parent_fingerprint: Optional[str] = None,
+    max_output_size: int = MAX_OUTPUT_SIZE,
 ) -> None:
     """Patch Python's subprocess module to enforce governance.
 
@@ -100,6 +109,8 @@ def patch_subprocess(
         content_mode: Optional content mode attestation (e.g., "full").
         workflow_id: Optional workflow identifier for receipt chaining.
         parent_fingerprint: Optional parent receipt fingerprint for chaining.
+        max_output_size: Max bytes of stdout/stderr to include in action_hash.
+            Output returned to the caller is never truncated. Default 10 MB.
     """
     global _patched
 
@@ -122,6 +133,7 @@ def patch_subprocess(
         "content_mode": content_mode,
         "workflow_id": workflow_id,
         "parent_fingerprint": parent_fingerprint,
+        "max_output_size": max_output_size,
     })
 
     # Store originals
@@ -173,7 +185,11 @@ def _resolve_command(args, kwargs):
     """
     cmd = args[0] if args else kwargs.get("args", [])
     if isinstance(cmd, str):
-        parts = cmd.split()
+        try:
+            parts = shlex.split(cmd)
+        except ValueError:
+            # Malformed shell syntax (unclosed quotes, etc.) — fallback
+            parts = cmd.split()
         binary = parts[0] if parts else ""
         argv = parts[1:]
     else:
@@ -263,7 +279,7 @@ def _emit_receipt(
     constitution_ref = None
     try:
         constitution_ref = constitution_to_receipt_ref(_state["constitution"])
-    except Exception:
+    except Exception:  # Broad catch: constitution_ref is optional metadata
         logger.debug("Could not build constitution_ref", exc_info=True)
 
     # Build receipt extensions
@@ -316,7 +332,7 @@ def _emit_receipt(
         result = _state["sink"].store(receipt_dict)
         if not result.ok:
             logger.warning("Receipt sink reported failures: %s", result.errors)
-    except Exception:
+    except Exception:  # Broad catch: sink persistence must not block intercepted operation
         logger.warning("Failed to persist CLI receipt", exc_info=True)
 
     return receipt.receipt_fingerprint
@@ -385,8 +401,22 @@ def _enforce_decision(
         raise PermissionError(f"Escalation required: {decision.reason}")
 
 
-def _compute_action_hash(result) -> str:
-    """Compute action_hash from a CompletedProcess result."""
+def _truncate_output(output: str, max_size: int) -> str:
+    """Truncate output for hashing. The caller's original output is never modified."""
+    if len(output) > max_size:
+        return output[:max_size] + f"\n[TRUNCATED: {len(output)} bytes, limit {max_size}]"
+    return output
+
+
+def _compute_action_hash(result, max_output_size: Optional[int] = None) -> str:
+    """Compute action_hash from a CompletedProcess result.
+
+    Large stdout/stderr is truncated before hashing (configurable limit).
+    The actual result object is never modified.
+    """
+    if max_output_size is None:
+        max_output_size = _state.get("max_output_size", MAX_OUTPUT_SIZE)
+
     stdout_str = ""
     stderr_str = ""
     if result.stdout is not None:
@@ -401,6 +431,10 @@ def _compute_action_hash(result) -> str:
             if isinstance(result.stderr, bytes)
             else str(result.stderr)
         )
+
+    # Truncate for hashing only — caller output is unchanged
+    stdout_str = _truncate_output(stdout_str, max_output_size)
+    stderr_str = _truncate_output(stderr_str, max_output_size)
 
     action_obj = {
         "exit_code": result.returncode,
@@ -593,7 +627,8 @@ def _patched_check_output(*args, **kwargs):
         if isinstance(output, bytes)
         else str(output)
     )
-    action_obj = {"exit_code": 0, "stderr": "", "stdout": stdout_str}
+    max_out = _state.get("max_output_size", MAX_OUTPUT_SIZE)
+    action_obj = {"exit_code": 0, "stderr": "", "stdout": _truncate_output(stdout_str, max_out)}
     action_hash = hash_obj(action_obj)
 
     event_type = _determine_event_type(decision)
@@ -683,10 +718,11 @@ class _PatchedPopen:
                 else str(stderr)
             )
 
+        max_out = _state.get("max_output_size", MAX_OUTPUT_SIZE)
         action_obj = {
             "exit_code": returncode,
-            "stderr": stderr_str,
-            "stdout": stdout_str,
+            "stderr": _truncate_output(stderr_str, max_out),
+            "stdout": _truncate_output(stdout_str, max_out),
         }
         action_hash = hash_obj(action_obj)
 
@@ -762,14 +798,75 @@ class _PatchedPopen:
 
 
 # =============================================================================
+# SHELL PIPELINE EVALUATION
+# =============================================================================
+
+def _evaluate_pipeline_commands(command: str):
+    """Evaluate each command in a shell pipeline individually.
+
+    Splits on shell operators (;, &&, ||, |) and also extracts commands
+    from backtick and $() substitutions.
+
+    Returns (decision, binary, argv) for the first blocked command,
+    or None if all sub-commands are allowed.
+    """
+    # Split on shell operators: ; && || |
+    # Order matters: || before | so double-pipe is matched first
+    sub_commands = re.split(r'\s*(?:;|&&|\|\||\|)\s*', command)
+
+    # Also extract commands from backtick and $() substitutions
+    backtick_cmds = re.findall(r'`([^`]+)`', command)
+    subshell_cmds = re.findall(r'\$\(([^)]+)\)', command)
+
+    all_cmds = sub_commands + backtick_cmds + subshell_cmds
+
+    for sub_cmd in all_cmds:
+        sub_cmd = sub_cmd.strip()
+        if not sub_cmd:
+            continue
+
+        try:
+            sub_parts = shlex.split(sub_cmd)
+        except ValueError:
+            sub_parts = sub_cmd.split()
+
+        if not sub_parts:
+            continue
+
+        sub_binary = os.path.basename(sub_parts[0])
+        sub_argv = sub_parts[1:]
+
+        sub_decision = evaluate_cli_authority(
+            sub_binary, sub_argv, _state["constitution"]
+        )
+
+        if sub_decision.decision in ("halt", "escalate"):
+            return (sub_decision, sub_binary, sub_argv)
+
+    return None
+
+
+# =============================================================================
 # PATCHED OS.SYSTEM
 # =============================================================================
 
 def _patched_os_system(command):
-    """Intercepted os.system with governance enforcement."""
-    # os.system takes a string command
+    """Intercepted os.system with governance enforcement.
+
+    Shell pipeline detection: os.system always uses the shell, so compound
+    commands (;, &&, ||, |, backticks, $()) are a shell injection vector.
+
+    - Strict mode: blanket-blocks any command containing shell operators.
+    - Non-strict mode: splits the pipeline and evaluates each sub-command
+      independently. A single blocked sub-command blocks the entire pipeline.
+    """
+    # Parse command with shlex (handles quoting, escaping, metacharacters)
     if isinstance(command, str):
-        parts = command.split()
+        try:
+            parts = shlex.split(command)
+        except ValueError:
+            # Malformed shell syntax (unclosed quotes, etc.)
+            parts = command.split()
         binary = parts[0] if parts else ""
         argv = parts[1:]
     else:
@@ -777,10 +874,36 @@ def _patched_os_system(command):
         argv = []
 
     binary_name = os.path.basename(binary)
-
     env_keys = sorted(os.environ.keys())
     cwd = os.getcwd()
 
+    # --- Shell pipeline detection ---
+    has_shell_ops = isinstance(command, str) and bool(SHELL_OPERATORS.search(command))
+    shell_pipeline_blocked = False
+
+    if has_shell_ops and _state["mode"] != "passthrough":
+        cli_perms = getattr(_state["constitution"], "cli_permissions", None)
+        is_strict = cli_perms is not None and cli_perms.mode == "strict"
+
+        if is_strict:
+            # Strict mode: blanket block ALL shell pipelines
+            decision = CliAuthorityDecision(
+                decision="halt",
+                reason="Shell pipeline detected in strict mode. "
+                       "Use subprocess.run with shell=False instead.",
+            )
+            shell_pipeline_blocked = True
+        else:
+            # Non-strict mode: evaluate each sub-command individually
+            blocked = _evaluate_pipeline_commands(command)
+            if blocked is not None:
+                decision, binary_name, argv = blocked
+                shell_pipeline_blocked = True
+
+    if not shell_pipeline_blocked:
+        decision = evaluate_cli_authority(binary_name, argv, _state["constitution"])
+
+    # Build input object and hashes
     input_obj = {
         "args": argv,
         "command": binary_name,
@@ -790,8 +913,11 @@ def _patched_os_system(command):
     input_hash = hash_obj(input_obj)
     reasoning_hash = EMPTY_HASH  # os.system has no justification mechanism
 
-    decision = evaluate_cli_authority(binary_name, argv, _state["constitution"])
+    exts = {"capture_limitation": "os.system"}
+    if shell_pipeline_blocked:
+        exts["shell_pipeline_blocked"] = True
 
+    # --- Enforcement ---
     if decision.decision == "halt" and _state["mode"] == "enforce":
         action_obj = {"exit_code": None, "stderr": "", "stdout": ""}
         action_hash = hash_obj(action_obj)
@@ -806,7 +932,7 @@ def _patched_os_system(command):
             argv=argv,
             cwd=cwd,
             justification=None,
-            extensions={"capture_limitation": "os.system"},
+            extensions=exts,
         )
         raise FileNotFoundError(
             errno.ENOENT,
@@ -828,11 +954,11 @@ def _patched_os_system(command):
             argv=argv,
             cwd=cwd,
             justification=None,
-            extensions={"capture_limitation": "os.system"},
+            extensions=exts,
         )
         raise PermissionError(f"Escalation required: {decision.reason}")
 
-    # Execute
+    # --- Execute ---
     retcode = _originals["os.system"](command)
 
     # os.system cannot capture stdout/stderr
@@ -852,7 +978,7 @@ def _patched_os_system(command):
         argv=argv,
         cwd=cwd,
         justification=None,
-        extensions={"capture_limitation": "os.system"},
+        extensions=exts,
     )
 
     return retcode
