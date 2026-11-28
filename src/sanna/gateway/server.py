@@ -803,6 +803,175 @@ class EscalationStore:
                 await self._save_to_disk_async()
             return entry
 
+    #: Outcome returned by :meth:`claim_async` when the caller now owns
+    #: the escalation and may resolve/dispatch it.
+    CLAIMED = "claimed"
+
+    async def claim_async(
+        self,
+        escalation_id: str,
+        *,
+        override_reason: str = "",
+        override_detail: str = "",
+    ) -> tuple[str, PendingEscalation | None]:
+        """Atomically claim a pending escalation for approval.
+
+        Under the store lock, re-reads the entry and transitions it
+        ``pending`` -> ``approved`` (the persisted "claimed / executing"
+        status) together with the approver's override reason/detail, then
+        persists the transition before returning.  Only one caller can
+        ever receive :attr:`CLAIMED` for a given escalation; every other
+        caller receives the refusal outcome and must not dispatch or
+        resolve it.
+
+        Returns ``(outcome, entry)`` where *outcome* is :attr:`CLAIMED`,
+        ``"not_found"``, ``"expired"``, or the entry's current non-pending
+        status (``"approved"`` / ``"failed"``).
+
+        If persisting the claim fails, the in-memory entry is restored to
+        its prior (pending) state and the exception propagates, so a claim
+        is never granted without being recorded.
+        """
+        async with self._lock:
+            entry = self._pending.get(escalation_id)
+            if entry is None:
+                return "not_found", None
+            if self.is_expired(entry):
+                return "expired", entry
+            if entry.status != "pending":
+                return entry.status, entry
+            prior = (entry.status, entry.override_reason, entry.override_detail)
+            entry.status = "approved"
+            entry.override_reason = override_reason
+            entry.override_detail = override_detail
+
+            def _rollback() -> None:
+                (
+                    entry.status, entry.override_reason, entry.override_detail,
+                ) = prior
+
+            await self._persist_or_rollback(_rollback)
+            return self.CLAIMED, entry
+
+    async def release_claim_async(
+        self, escalation_id: str,
+    ) -> PendingEscalation | None:
+        """Return a claimed (``approved``) escalation to ``pending``.
+
+        Only for claims whose action was never dispatched (e.g. blocked by
+        the circuit breaker), so the approval may be retried.  No-op for
+        entries that are missing or not in ``approved`` status.  If the
+        release cannot be persisted, the entry stays ``approved`` (the
+        conservative, non-retryable state) and the exception propagates.
+        """
+        async with self._lock:
+            entry = self._pending.get(escalation_id)
+            if entry is None or entry.status != "approved":
+                return entry
+            entry.status = "pending"
+
+            def _rollback() -> None:
+                entry.status = "approved"
+
+            await self._persist_or_rollback(_rollback)
+            return entry
+
+    #: Outcome returned by :meth:`deny_async` when the caller's denial is
+    #: the escalation's final resolution.
+    DENIED = "denied"
+
+    async def deny_async(
+        self, escalation_id: str,
+    ) -> tuple[str, PendingEscalation | None]:
+        """Atomically resolve a ``pending`` escalation as denied.
+
+        The denial counterpart of :meth:`claim_async`, under the same lock
+        and status contract: the entry is re-read under the store lock and
+        removed only if it is still ``pending``, and the removal is
+        persisted before returning.  A claimed (``approved``) entry belongs
+        to the in-flight approval and is never retired here, so a denial
+        can never race an approved dispatch into two final outcomes.
+
+        Returns ``(outcome, entry)`` where *outcome* is :attr:`DENIED`
+        (the caller owns the final resolution and must emit its receipt),
+        ``"not_found"``, ``"expired"`` (an expired, non-executing entry
+        was discarded; it is not a denial), or the entry's current
+        non-pending status (``"approved"`` / ``"failed"``), which the
+        caller must refuse without emitting a resolution.
+
+        If persisting the removal fails, the entry is restored and the
+        exception propagates, so a denial is never granted without being
+        recorded.
+        """
+        async with self._lock:
+            entry = self._pending.get(escalation_id)
+            if entry is None:
+                return "not_found", None
+            if entry.status == "approved":
+                return entry.status, entry
+            expired = self.is_expired(entry)
+            if not expired and entry.status != "pending":
+                return entry.status, entry
+            del self._pending[escalation_id]
+            await self._persist_or_rollback(
+                lambda: self._pending.__setitem__(escalation_id, entry),
+            )
+            return ("expired" if expired else self.DENIED), entry
+
+    async def remove_expired_async(self, escalation_id: str) -> bool:
+        """Discard *escalation_id* if it is expired and not claimed.
+
+        Conditional under the store lock: a claimed (``approved``) entry
+        is owned by an in-flight approval and is left for that approval
+        (or the background purge) to retire.  Returns True if removed.
+        """
+        async with self._lock:
+            entry = self._pending.get(escalation_id)
+            if (
+                entry is None
+                or entry.status == "approved"
+                or not self.is_expired(entry)
+            ):
+                return False
+            del self._pending[escalation_id]
+            await self._persist_or_rollback(
+                lambda: self._pending.__setitem__(escalation_id, entry),
+            )
+            return True
+
+    async def _persist_or_rollback(self, rollback: Any) -> None:
+        """Persist a lifecycle transition just applied in memory.
+
+        Must be called with ``self._lock`` held, immediately after the
+        in-memory mutation.  If the write fails, *rollback* undoes the
+        mutation and the write error propagates.
+
+        Cancellation boundary: the executor write cannot be interrupted
+        once started, so a cancelled caller still waits (shielded) for the
+        write to finish before the lock is released.  That keeps a second
+        lock holder from racing a half-finished write, and makes the
+        rollback decision match what actually reached disk: a landed write
+        keeps the transition, a failed one is rolled back.  The
+        cancellation is re-raised afterwards in both cases.
+        """
+        if not self._persist_path:
+            return
+        write = _asyncio.ensure_future(self._save_to_disk_async())
+        cancelled = False
+        while not write.done():
+            try:
+                await _asyncio.shield(write)
+            except _asyncio.CancelledError:
+                if not write.cancelled():
+                    cancelled = True  # caller cancelled; finish the write
+            except Exception:  # Broad catch: inspected below
+                pass
+        if write.cancelled() or write.exception() is not None:
+            rollback()
+        if cancelled:
+            raise _asyncio.CancelledError()
+        write.result()  # re-raise a write failure
+
     def __len__(self) -> int:
         return len(self._pending)
 
@@ -2554,6 +2723,40 @@ class SannaGateway:
             )
 
         # Block F: circuit breaker — per-downstream state check
+        blocked = await self._circuit_gate(name, original, arguments, ds_state)
+        if blocked is not None:
+            return blocked
+
+        # CLOSED — forward normally
+        # No constitution -> transparent passthrough (Block B behavior)
+        if self._constitution is None:
+            result = await ds_state.connection.call_tool(
+                original, arguments,
+            )
+            await self._after_downstream_call(result, ds_state)
+            return result
+
+        # -- Block C: enforcement --
+        return await self._enforced_call(
+            name, original, arguments, ds_state,
+        )
+
+    async def _circuit_gate(
+        self,
+        name: str,
+        original: str,
+        arguments: dict[str, Any],
+        ds_state: _DownstreamState,
+    ) -> types.CallToolResult | None:
+        """Apply the per-downstream circuit breaker before a dispatch.
+
+        Returns ``None`` when the circuit is (or, after a successful
+        cooldown probe, has become) CLOSED and the call may proceed.
+        Otherwise returns the unhealthy error result — after emitting the
+        ``downstream_unhealthy`` error receipt when a constitution is
+        loaded — and the caller must not dispatch.  Shared by ordinary
+        forwarding and approved-escalation forwarding.
+        """
         if ds_state.circuit_state == CircuitState.OPEN:
             # Check if cooldown has elapsed → transition to HALF_OPEN
             if ds_state.circuit_opened_at is not None:
@@ -2622,19 +2825,7 @@ class SannaGateway:
                 await self._persist_receipt_async(receipt)
             return error_result
 
-        # CLOSED — forward normally
-        # No constitution -> transparent passthrough (Block B behavior)
-        if self._constitution is None:
-            result = await ds_state.connection.call_tool(
-                original, arguments,
-            )
-            await self._after_downstream_call(result, ds_state)
-            return result
-
-        # -- Block C: enforcement --
-        return await self._enforced_call(
-            name, original, arguments, ds_state,
-        )
+        return None
 
     async def _enforced_call(
         self,
@@ -3123,7 +3314,8 @@ class SannaGateway:
             )
 
         if self._escalation_store.is_expired(entry):
-            await self._escalation_store.remove_async(escalation_id)
+            # Conditional: never retires a claim owned by an in-flight approval.
+            await self._escalation_store.remove_expired_async(escalation_id)
             return types.CallToolResult(
                 content=[types.TextContent(
                     type="text",
@@ -3135,45 +3327,10 @@ class SannaGateway:
                 isError=True,
             )
 
-        # Guard: only pending escalations can be approved
-        if entry.status == "approved":
-            logger.warning(
-                "Duplicate approve for %s (status: approved)",
-                escalation_id,
-            )
-            return types.CallToolResult(
-                content=[types.TextContent(
-                    type="text",
-                    text=json.dumps({
-                        "error": "ESCALATION_ALREADY_EXECUTING",
-                        "escalation_id": escalation_id,
-                        "detail": (
-                            "This escalation is already being executed. "
-                            "It may have been approved previously."
-                        ),
-                    }),
-                )],
-                isError=True,
-            )
-        if entry.status == "failed":
-            logger.warning(
-                "Approve attempted for failed escalation %s",
-                escalation_id,
-            )
-            return types.CallToolResult(
-                content=[types.TextContent(
-                    type="text",
-                    text=json.dumps({
-                        "error": "ESCALATION_FAILED",
-                        "escalation_id": escalation_id,
-                        "detail": (
-                            "This escalation previously failed during "
-                            "execution. Create a new escalation to retry."
-                        ),
-                    }),
-                )],
-                isError=True,
-            )
+        # Guard: only pending escalations can be approved (fast path; the
+        # authoritative check is the atomic claim below).
+        if entry.status in ("approved", "failed"):
+            return self._approval_refusal(escalation_id, entry.status)
 
         # Validate approval token (after existence/expiry/status checks)
         if self._require_approval_token:
@@ -3239,132 +3396,35 @@ class SannaGateway:
                 isError=True,
             )
 
-        # Terminal denial: after all credential/reason validation and before
-        # any state change or execution, re-resolve authority against the
-        # current constitution and operator policy.  A pending entry whose
-        # action is now cannot_execute must never execute.
-        if self._constitution is not None:
-            current = self._resolve_authority_decision(
-                entry.original_name,
-                entry.arguments,
-                self._downstream_states.get(entry.server_name),
+        # Atomic claim: under the store lock, transition pending -> approved
+        # (with override reason/detail) and persist it.  Concurrent approvals
+        # that passed the checks above race here; exactly one wins and every
+        # other caller is refused before any resolution or dispatch.
+        outcome, claimed = await self._escalation_store.claim_async(
+            escalation_id,
+            override_reason=override_reason,
+            override_detail=override_detail,
+        )
+        if outcome != EscalationStore.CLAIMED:
+            if outcome == "expired":
+                await self._escalation_store.remove_expired_async(escalation_id)
+            return self._approval_refusal(escalation_id, outcome)
+        entry = claimed
+
+        # We own the claim.  Every step before the downstream call (policy
+        # re-check, deferred reasoning, connection and circuit-breaker
+        # safeguards) runs in _prepare_claimed_approval; if one raises or the
+        # request is cancelled, nothing was dispatched, so the claim is
+        # released back to pending (a no-op if a step already resolved it).
+        try:
+            early_result, reasoning_evaluation, ds_state = (
+                await self._prepare_claimed_approval(entry)
             )
-            if self._is_terminal_denial(current):
-                return await self._deny_terminal_escalation(entry, current)
-
-        # Store override reason/detail on entry for receipt
-        entry.override_reason = override_reason
-        entry.override_detail = override_detail
-
-        # Mark as approved (keep in store until execution completes)
-        await self._escalation_store.mark_status_async(escalation_id, "approved")
-
-        # Block G deferred: reasoning evaluation for evaluate_before_escalation: false
-        reasoning_evaluation = None
-        if self._reasoning_evaluator:
-            reasoning_config = self._constitution.reasoning
-            if reasoning_config and not reasoning_config.evaluate_before_escalation:
-                try:
-                    reasoning_evaluation = (
-                        await self._reasoning_evaluator.evaluate(
-                            tool_name=entry.original_name,
-                            args=entry.arguments,
-                            enforcement_level="must_escalate",
-                        )
-                    )
-                except Exception:  # Broad catch: reasoning evaluator must not block enforcement
-                    logger.exception(
-                        "Reasoning evaluator error for %s (deferred)",
-                        entry.original_name,
-                    )
-                    from sanna.gateway.receipt_v2 import ReasoningEvaluation
-                    reasoning_evaluation = ReasoningEvaluation(
-                        assurance="none",
-                        checks=[],
-                        overall_score=0.0,
-                        passed=False,
-                        failure_reason="evaluator_error",
-                    )
-
-                # If deferred reasoning fails, deny even after approval
-                if reasoning_evaluation and not reasoning_evaluation.passed:
-                    deny = False
-                    fr = reasoning_evaluation.failure_reason
-
-                    if fr == "missing_required_justification":
-                        if reasoning_config.on_missing_justification == "block":
-                            deny = True
-                    elif reasoning_config.auto_deny_on_reasoning_failure:
-                        deny = True
-                    elif reasoning_config.on_check_error == "block":
-                        deny = True
-
-                    if deny:
-                        await self._escalation_store.mark_status_async(
-                            escalation_id, "failed",
-                        )
-                        from sanna.enforcement import AuthorityDecision as AD
-                        from sanna.receipt import HaltEvent
-
-                        deny_reason = (
-                            f"Reasoning evaluation failed after approval: "
-                            f"{fr}"
-                        )
-                        deny_decision = AD(
-                            decision="halt",
-                            reason=deny_reason,
-                            boundary_type="must_escalate",
-                        )
-                        receipt = self._generate_receipt(
-                            prefixed_name=entry.prefixed_name,
-                            original_name=entry.original_name,
-                            arguments=entry.arguments,
-                            result_text=deny_reason,
-                            decision=deny_decision,
-                            authority_decisions=[{
-                                "action": entry.original_name,
-                                "decision": "halt",
-                                "reason": deny_reason,
-                                "boundary_type": "must_escalate",
-                                "timestamp": datetime.now(
-                                    timezone.utc,
-                                ).isoformat(),
-                            }],
-                            invariants_scope="full",
-                            escalation_id=escalation_id,
-                            escalation_receipt_id=entry.escalation_receipt_id,
-                            escalation_receipt_fingerprint=(
-                                entry.escalation_receipt_fingerprint
-                            ),
-                            escalation_resolution="denied_by_reasoning",
-                            server_name=entry.server_name,
-                            reasoning_evaluation=reasoning_evaluation,
-                        )
-                        self._last_receipt = receipt
-                        await self._persist_receipt_async(receipt)
-
-                        return types.CallToolResult(
-                            content=[types.TextContent(
-                                type="text",
-                                text=deny_reason,
-                            )],
-                            isError=True,
-                        )
-
-        # Look up correct downstream for this escalation
-        ds_state = self._downstream_states.get(entry.server_name)
-        if ds_state is None or ds_state.connection is None:
-            await self._escalation_store.mark_status_async(escalation_id, "failed")
-            return types.CallToolResult(
-                content=[types.TextContent(
-                    type="text",
-                    text=(
-                        f"Gateway not connected to downstream server "
-                        f"'{entry.server_name}'"
-                    ),
-                )],
-                isError=True,
-            )
+        except BaseException:  # Broad catch incl. cancellation: release un-dispatched claim, then re-raise
+            await self._release_approval_claim(escalation_id)
+            raise
+        if early_result is not None:
+            return early_result
 
         try:
             # Strip _justification before forwarding to downstream
@@ -3430,6 +3490,251 @@ class SannaGateway:
         await self._persist_receipt_async(receipt)
 
         return tool_result
+
+    @staticmethod
+    def _approval_refusal(
+        escalation_id: str, outcome: str, action: str = "approve",
+    ) -> types.CallToolResult:
+        """Error result for an approve/deny that does not own the escalation.
+
+        *outcome* is a non-pending status (``approved`` / ``failed``) or a
+        refused :meth:`EscalationStore.claim_async` /
+        :meth:`EscalationStore.deny_async` outcome.  *action* only labels
+        the log line.
+        """
+        if outcome == "approved":
+            logger.warning(
+                "Refused %s for %s (status: approved, already executing)",
+                action, escalation_id,
+            )
+            payload = {
+                "error": "ESCALATION_ALREADY_EXECUTING",
+                "escalation_id": escalation_id,
+                "detail": (
+                    "This escalation is already being executed. "
+                    "It may have been approved previously."
+                ),
+            }
+        elif outcome == "failed":
+            logger.warning(
+                "Refused %s for failed escalation %s",
+                action, escalation_id,
+            )
+            payload = {
+                "error": "ESCALATION_FAILED",
+                "escalation_id": escalation_id,
+                "detail": (
+                    "This escalation previously failed during "
+                    "execution. Create a new escalation to retry."
+                ),
+            }
+        elif outcome == "expired":
+            payload = {
+                "error": "ESCALATION_EXPIRED",
+                "escalation_id": escalation_id,
+            }
+        else:  # "not_found"
+            payload = {
+                "error": "ESCALATION_NOT_FOUND",
+                "escalation_id": escalation_id,
+            }
+        return types.CallToolResult(
+            content=[types.TextContent(
+                type="text", text=json.dumps(payload),
+            )],
+            isError=True,
+        )
+
+    async def _release_approval_claim(self, escalation_id: str) -> None:
+        """Best-effort return of an un-dispatched claim to ``pending``.
+
+        If the release cannot be persisted the entry stays ``approved``
+        (non-retryable), which is the conservative outcome; the failure is
+        logged rather than masking the caller's original error/result.
+        """
+        try:
+            await self._escalation_store.release_claim_async(escalation_id)
+        except Exception:  # Broad catch: keep conservative claimed state
+            logger.warning(
+                "Could not release approval claim for %s; it remains "
+                "claimed (approved) and will not be re-dispatched",
+                escalation_id,
+                exc_info=True,
+            )
+
+    def _current_terminal_denial(self, entry: PendingEscalation) -> Any:
+        """Return the current cannot_execute decision for *entry*, if any.
+
+        Re-resolves authority against the constitution and operator policy
+        as they are *now*, so a policy that tightened after the escalation
+        was created (or while an approval was in flight) is honored.
+        """
+        if self._constitution is None:
+            return None
+        current = self._resolve_authority_decision(
+            entry.original_name,
+            entry.arguments,
+            self._downstream_states.get(entry.server_name),
+        )
+        return current if self._is_terminal_denial(current) else None
+
+    async def _prepare_claimed_approval(
+        self, entry: PendingEscalation,
+    ) -> tuple[types.CallToolResult | None, Any, _DownstreamState | None]:
+        """Run every pre-dispatch step for an escalation this caller claimed.
+
+        Returns ``(early_result, reasoning_evaluation, ds_state)``.  When
+        *early_result* is not ``None`` the approval was resolved without
+        dispatch (terminal policy denial, deferred-reasoning denial, missing
+        connection, or circuit breaker) and the entry has already been
+        left in a coherent state: removed, ``failed``, or released back to
+        ``pending``.  Otherwise the caller may dispatch to *ds_state*.
+        """
+        escalation_id = entry.escalation_id
+
+        # Terminal denial: re-resolve authority against the current
+        # constitution and operator policy.  A claimed entry whose action is
+        # now cannot_execute must never execute.  Runs only for the single
+        # claim winner, so the denial is resolved (and receipted) once.
+        terminal = self._current_terminal_denial(entry)
+        if terminal is not None:
+            return (
+                await self._deny_terminal_escalation(entry, terminal),
+                None, None,
+            )
+
+        # Block G deferred: reasoning evaluation for evaluate_before_escalation: false
+        reasoning_evaluation = None
+        if self._reasoning_evaluator:
+            reasoning_config = self._constitution.reasoning
+            if reasoning_config and not reasoning_config.evaluate_before_escalation:
+                try:
+                    reasoning_evaluation = (
+                        await self._reasoning_evaluator.evaluate(
+                            tool_name=entry.original_name,
+                            args=entry.arguments,
+                            enforcement_level="must_escalate",
+                        )
+                    )
+                except Exception:  # Broad catch: reasoning evaluator must not block enforcement
+                    logger.exception(
+                        "Reasoning evaluator error for %s (deferred)",
+                        entry.original_name,
+                    )
+                    from sanna.gateway.receipt_v2 import ReasoningEvaluation
+                    reasoning_evaluation = ReasoningEvaluation(
+                        assurance="none",
+                        checks=[],
+                        overall_score=0.0,
+                        passed=False,
+                        failure_reason="evaluator_error",
+                    )
+
+                # If deferred reasoning fails, deny even after approval
+                if reasoning_evaluation and not reasoning_evaluation.passed:
+                    deny = False
+                    fr = reasoning_evaluation.failure_reason
+
+                    if fr == "missing_required_justification":
+                        if reasoning_config.on_missing_justification == "block":
+                            deny = True
+                    elif reasoning_config.auto_deny_on_reasoning_failure:
+                        deny = True
+                    elif reasoning_config.on_check_error == "block":
+                        deny = True
+
+                    if deny:
+                        await self._escalation_store.mark_status_async(
+                            escalation_id, "failed",
+                        )
+                        from sanna.enforcement import AuthorityDecision as AD
+
+                        deny_reason = (
+                            f"Reasoning evaluation failed after approval: "
+                            f"{fr}"
+                        )
+                        deny_decision = AD(
+                            decision="halt",
+                            reason=deny_reason,
+                            boundary_type="must_escalate",
+                        )
+                        receipt = self._generate_receipt(
+                            prefixed_name=entry.prefixed_name,
+                            original_name=entry.original_name,
+                            arguments=entry.arguments,
+                            result_text=deny_reason,
+                            decision=deny_decision,
+                            authority_decisions=[{
+                                "action": entry.original_name,
+                                "decision": "halt",
+                                "reason": deny_reason,
+                                "boundary_type": "must_escalate",
+                                "timestamp": datetime.now(
+                                    timezone.utc,
+                                ).isoformat(),
+                            }],
+                            invariants_scope="full",
+                            escalation_id=escalation_id,
+                            escalation_receipt_id=entry.escalation_receipt_id,
+                            escalation_resolution="denied_by_reasoning",
+                            server_name=entry.server_name,
+                            reasoning_evaluation=reasoning_evaluation,
+                        )
+                        self._last_receipt = receipt
+                        await self._persist_receipt_async(receipt)
+
+                        return (
+                            types.CallToolResult(
+                                content=[types.TextContent(
+                                    type="text",
+                                    text=deny_reason,
+                                )],
+                                isError=True,
+                            ),
+                            reasoning_evaluation, None,
+                        )
+
+        # Look up correct downstream for this escalation
+        ds_state = self._downstream_states.get(entry.server_name)
+        if ds_state is None or ds_state.connection is None:
+            await self._escalation_store.mark_status_async(escalation_id, "failed")
+            return (
+                types.CallToolResult(
+                    content=[types.TextContent(
+                        type="text",
+                        text=(
+                            f"Gateway not connected to downstream server "
+                            f"'{entry.server_name}'"
+                        ),
+                    )],
+                    isError=True,
+                ),
+                reasoning_evaluation, None,
+            )
+
+        # Ordinary circuit-breaker safeguards (same gate, probe and
+        # downstream_unhealthy receipt as normal forwarding), evaluated on
+        # the stored escalation arguments.  A blocked approval was never
+        # dispatched, so the claim returns to pending and may be retried
+        # once the downstream recovers.
+        blocked = await self._circuit_gate(
+            entry.prefixed_name, entry.original_name, entry.arguments,
+            ds_state,
+        )
+        if blocked is not None:
+            await self._release_approval_claim(escalation_id)
+            return blocked, reasoning_evaluation, None
+
+        # Policy may have tightened during the awaits above (reasoning
+        # evaluation, circuit probe): re-check immediately before dispatch.
+        terminal = self._current_terminal_denial(entry)
+        if terminal is not None:
+            return (
+                await self._deny_terminal_escalation(entry, terminal),
+                reasoning_evaluation, None,
+            )
+
+        return None, reasoning_evaluation, ds_state
 
     async def _deny_terminal_escalation(
         self, entry: PendingEscalation, decision: Any,
@@ -3521,34 +3826,16 @@ class SannaGateway:
                 isError=True,
             )
 
-        entry = self._escalation_store.get(escalation_id)
-        if entry is None:
-            return types.CallToolResult(
-                content=[types.TextContent(
-                    type="text",
-                    text=json.dumps({
-                        "error": "ESCALATION_NOT_FOUND",
-                        "escalation_id": escalation_id,
-                    }),
-                )],
-                isError=True,
-            )
-
-        if self._escalation_store.is_expired(entry):
-            await self._escalation_store.remove_async(escalation_id)
-            return types.CallToolResult(
-                content=[types.TextContent(
-                    type="text",
-                    text=json.dumps({
-                        "error": "ESCALATION_EXPIRED",
-                        "escalation_id": escalation_id,
-                    }),
-                )],
-                isError=True,
-            )
-
-        # Remove from store (resolved)
-        await self._escalation_store.remove_async(escalation_id)
+        # Atomic pending-only denial: under the store lock, re-read the entry
+        # and remove it only if it is still pending, persisting the removal
+        # before any receipt.  An escalation claimed by an approval (in
+        # flight, status approved) or failed is refused without a receipt, so
+        # concurrent approve/deny requests yield exactly one final outcome.
+        # If the removal cannot be persisted the entry stays pending and the
+        # error propagates (no receipt).
+        outcome, entry = await self._escalation_store.deny_async(escalation_id)
+        if outcome != EscalationStore.DENIED:
+            return self._approval_refusal(escalation_id, outcome, action="deny")
 
         result_text = (
             f"Escalation {escalation_id} denied by user. "
