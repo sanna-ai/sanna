@@ -77,6 +77,35 @@ _STANDALONE_FINGERPRINT_ERROR_PREFIXES = (
 # The bundle verifies the receipt->constitution binding itself (steps 4-5), so
 # the standalone "no constitution supplied" notice does not apply.
 _STANDALONE_CHAIN_SKIPPED_WARNING_PREFIX = "Constitution chain NOT verified"
+# When the receipt key is trust-anchored, standalone also checks the receipt
+# signature (it is what lets standalone attribute a legacy ``hashes_only``
+# omission to the signer). Bundle step 6 reports the signature verdict itself,
+# so these standalone signature diagnostics are not repeated by step 2.
+_STANDALONE_SIGNATURE_ERROR_PREFIXES = (
+    "Receipt signature verification FAILED",
+    "Receipt has no signature but a public key was provided",
+)
+
+
+def _trusted_receipt_key_path(
+    receipt_pub_key_path: str,
+    trusted_key_ids: Optional[set[str]],
+) -> Optional[str]:
+    """The receipt key path iff that key is independently trust-anchored.
+
+    The key_id is computed from the key material itself; the bundle's file
+    name and the receipt's claimed ``receipt_signature.key_id`` are
+    bundle-provided and prove only self-consistency, so they never qualify a
+    key as externally trusted. Without an anchor nothing is trusted.
+    """
+    if not trusted_key_ids:
+        return None
+    from .crypto import compute_key_id, load_public_key
+    try:
+        actual_key_id = compute_key_id(load_public_key(receipt_pub_key_path))
+    except (ValueError, TypeError, OSError):
+        return None
+    return receipt_pub_key_path if actual_key_id in trusted_key_ids else None
 
 
 # =============================================================================
@@ -290,7 +319,10 @@ def verify_bundle(
     2. **Receipt schema** - receipt validates against JSON schema and passes
        standalone ``verify_receipt`` (content hashes, redaction/privacy
        claims, status and count consistency). Standalone failures fail this
-       step; standalone warnings are kept on ``warnings``.
+       step; standalone warnings are kept on ``warnings``. The receipt key is
+       handed to standalone (so it may rely on the receipt signature, e.g. to
+       attribute a legacy ``hashes_only`` omission) only when its computed
+       key_id is in ``trusted_key_ids``; signature diagnostics stay in step 6.
     3. **Receipt fingerprint** - deterministic fingerprint matches.
     4. **Constitution signature** - Ed25519 signature valid.
     5. **Provenance chain** - receipt->constitution binding intact.
@@ -509,7 +541,18 @@ def verify_bundle(
         # ---- Step 2: Receipt schema ----
         from .verify import load_schema, verify_receipt as _verify_receipt
         schema = load_schema()
-        receipt_result = _verify_receipt(receipt, schema)
+        # Standalone may only rely on the receipt signature (e.g. to attribute
+        # a legacy hashes_only omission that no fingerprint-bound declaration
+        # covers) when the resolved receipt key is externally trusted, i.e.
+        # its computed key_id is in the caller's out-of-band anchor. An
+        # unanchored bundle is verified exactly as standalone would verify the
+        # receipt without a key.
+        trusted_receipt_key = _trusted_receipt_key_path(
+            receipt_pub_key_path, trusted_key_ids,
+        )
+        receipt_result = _verify_receipt(
+            receipt, schema, public_key_path=trusted_receipt_key,
+        )
 
         # Surface every standalone warning (legacy/informational notices,
         # redacted fields, omitted hashes_only content) except the
@@ -537,10 +580,14 @@ def verify_bundle(
             # redaction/privacy claim, status/count consistency, hash format,
             # required fields...). The bundle verdict must be at least as
             # strict as standalone verification of the same receipt bytes.
-            # Fingerprint diagnostics are reported once, by step 3.
+            # Fingerprint diagnostics are reported once, by step 3, and
+            # signature diagnostics once, by step 6. Any other consequence of
+            # an unverified signature (e.g. an omission that therefore cannot
+            # be attributed) is kept here.
             standalone_errors = [
                 e for e in receipt_result.errors
                 if not e.startswith(_STANDALONE_FINGERPRINT_ERROR_PREFIXES)
+                and not e.startswith(_STANDALONE_SIGNATURE_ERROR_PREFIXES)
             ]
             if standalone_errors:
                 checks.append(BundleCheck(

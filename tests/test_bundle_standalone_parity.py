@@ -13,6 +13,12 @@ Every receipt here is produced by the normal constitution receipt producer
 then honestly signed with the test key, exactly as an emitter would. Each test
 verifies the very ``receipt.json`` bytes stored in the bundle with both the
 standalone verifier and the bundle verifier.
+
+A legacy stripped ``hashes_only`` gateway call (no fingerprint-bound omission
+declaration) can only be attributed via an externally trusted receipt
+signature. The bundle hands its receipt key to standalone only when the key's
+computed key_id is in the caller's trust anchor, so those cases are verified
+both anchored (accepted) and unanchored (not certified).
 """
 
 from __future__ import annotations
@@ -31,7 +37,7 @@ from sanna.constitution import (
     save_constitution,
     sign_constitution,
 )
-from sanna.crypto import generate_keypair, sign_receipt
+from sanna.crypto import compute_key_id, generate_keypair, load_public_key, sign_receipt
 from sanna.enforcement import configure_checks
 from sanna.middleware import build_trace_data, generate_constitution_receipt
 from sanna.verify import load_schema, verify_receipt
@@ -147,37 +153,129 @@ def test_legacy_cv9_bundle_valid_with_informational_warning(tmp_path, keypair, s
     assert not any(w.startswith(CHAIN_SKIPPED) for w in result.warnings)
 
 
-def test_hashes_only_gateway_bundle_valid_with_missing_content_warning(
+def _key_id(pub) -> str:
+    """Actual cryptographic key_id of a public key file (the anchor entry)."""
+    return compute_key_id(load_public_key(str(pub)))
+
+
+def test_legacy_hashes_only_omission_accepted_by_anchored_bundle(
     tmp_path, keypair, signed_const_path,
 ):
+    """A legitimately signed legacy stripped hashes_only gateway call.
+
+    No fingerprint-bound declaration covers the omission, so it can only be
+    attributed through the receipt signature under an externally trusted key:
+    exactly what standalone does when given that key out of band.
+    """
+    _, pub = keypair
     receipt = _hashes_only(_produce(signed_const_path, gateway=True))
     assert receipt["checks_version"] == "10"
     bundle, rpath = _bundle(tmp_path, keypair, signed_const_path, receipt, "hashes_only")
 
-    standalone = _standalone_on_bundle_bytes(bundle, rpath)
+    with zipfile.ZipFile(bundle) as zf:
+        stored = json.loads(zf.read("receipt.json"))
+    standalone = verify_receipt(stored, load_schema(), public_key_path=str(pub))
     assert standalone.valid, standalone.errors
 
-    result = verify_bundle(bundle)
+    result = verify_bundle(bundle, trusted_key_ids={_key_id(pub)})
+    assert result.trust_anchored is True
     assert result.valid is True, result.errors
     assert all(c.passed for c in result.checks)
+    assert result.errors == []
+    # The digests are preserved, not recomputed; the notice says so.
     notice = [w for w in result.warnings if "hashes_only" in w and "not recomputed" in w]
     assert notice, result.warnings
     assert notice[0] in _check(result, "Receipt schema").detail
 
 
+def test_legacy_hashes_only_omission_not_certified_without_external_trust(
+    tmp_path, keypair, signed_const_path,
+):
+    """Bundle self-consistency (bundled key + matching file name + valid
+    signature) must not certify a historic omission: without an anchor that
+    allowlists the receipt key, the bundle is as strict as standalone with no
+    key, and the failure is the omission attribution, not the signature."""
+    _, pub = keypair
+    receipt = _hashes_only(_produce(signed_const_path, gateway=True))
+    bundle, rpath = _bundle(tmp_path, keypair, signed_const_path, receipt, "untrusted")
+
+    untrusted_standalone = _standalone_on_bundle_bytes(bundle, rpath)
+    assert not untrusted_standalone.valid
+    assert untrusted_standalone.exit_code != 2
+
+    for anchor in (None, {"0" * 64}):
+        result = verify_bundle(bundle, trusted_key_ids=anchor)
+        assert result.valid is False, anchor
+        schema_check = _check(result, "Receipt schema")
+        assert schema_check.passed is False, anchor
+        for err in untrusted_standalone.errors:
+            assert err in result.errors
+        # The signature is genuinely valid and reported once, by step 6.
+        assert _check(result, "Receipt signature").passed is True
+
+
+def test_trusted_key_does_not_certify_raw_content_on_hashes_only(
+    tmp_path, keypair, signed_const_path,
+):
+    """External trust attributes an omission; it never excuses raw content."""
+    _, pub = keypair
+    receipt = _raw_content_on_hashes_only(_produce(signed_const_path, gateway=True))
+    bundle, _ = _bundle(tmp_path, keypair, signed_const_path, receipt, "raw_trusted")
+
+    result = verify_bundle(bundle, trusted_key_ids={_key_id(pub)})
+    assert result.valid is False
+    schema_check = _check(result, "Receipt schema")
+    assert schema_check.passed is False
+    assert "carries raw inputs/outputs" in schema_check.detail
+    assert _check(result, "Receipt signature").passed is True
+    assert _check(result, "Trust anchor").passed is True
+
+
+def test_anchored_signature_failure_reported_once(tmp_path, keypair, signed_const_path):
+    """Standalone also checks the signature under a trusted key; the bundle
+    must report a bad signature through step 6 only."""
+    _, pub = keypair
+    receipt = _hashes_only(_produce(signed_const_path, gateway=True))
+    bundle, rpath = _bundle(tmp_path, keypair, signed_const_path, receipt, "badsig")
+
+    # Re-pack with a corrupted (but well-formed) signature value.
+    with zipfile.ZipFile(bundle) as zf:
+        members = {n: zf.read(n) for n in zf.namelist()}
+    tampered = json.loads(members["receipt.json"])
+    sig = tampered["receipt_signature"]["signature"]
+    tampered["receipt_signature"]["signature"] = ("A" if sig[0] != "A" else "B") + sig[1:]
+    members["receipt.json"] = json.dumps(tampered, indent=2).encode()
+    bad_bundle = tmp_path / "badsig_repacked.zip"
+    with zipfile.ZipFile(bad_bundle, "w") as zf:
+        for name, data in members.items():
+            zf.writestr(name, data)
+
+    result = verify_bundle(bad_bundle, trusted_key_ids={_key_id(pub)})
+    assert result.valid is False
+    assert _check(result, "Receipt signature").passed is False
+    assert result.errors.count("Receipt signature verification failed") == 1
+    assert not any(e.startswith("Receipt signature verification FAILED") for e in result.errors)
+    assert "Receipt signature verification FAILED" not in _check(result, "Receipt schema").detail
+
+
 def test_cli_shows_missing_content_warning(tmp_path, keypair, signed_const_path, capsys):
     from sanna.cli import main_verify_bundle
 
+    _, pub = keypair
     receipt = _hashes_only(_produce(signed_const_path, gateway=True))
     bundle, _ = _bundle(tmp_path, keypair, signed_const_path, receipt, "cli")
+    anchor = tmp_path / "trusted_key_ids.txt"
+    anchor.write_text(_key_id(pub) + "\n", encoding="utf-8")
 
-    with patch("sys.argv", ["sanna-verify-bundle", "--json", str(bundle)]):
+    with patch("sys.argv", ["sanna-verify-bundle", "--json",
+                            "--trusted-key-ids", str(anchor), str(bundle)]):
         assert main_verify_bundle() == 0
     data = json.loads(capsys.readouterr().out)
     assert data["valid"] is True
     assert any("hashes_only" in w and "not recomputed" in w for w in data["warnings"])
 
-    with patch("sys.argv", ["sanna-verify-bundle", str(bundle)]):
+    with patch("sys.argv", ["sanna-verify-bundle",
+                            "--trusted-key-ids", str(anchor), str(bundle)]):
         assert main_verify_bundle() == 0
     out = capsys.readouterr().out
     assert "WARNING: content_mode='hashes_only'" in out
