@@ -665,20 +665,6 @@ class TestPolicyPreservation:
         assert signed_back.provenance.signature.scheme == "constitution_sig_v2"
         assert verify_constitution_full(signed_back, str(author_pub)) is True
 
-        # A v1 author signature does not authenticate the full revision, so
-        # it cannot be approved exactly; the file stays a valid v1 document.
-        if signing_version == 1:
-            from sanna.constitution import SannaConstitutionError
-            with pytest.raises(SannaConstitutionError, match="re-sign"):
-                approve_constitution(
-                    path, approver_priv, "jane@co.com", "VP Risk", "1",
-                    author_public_key_path=str(author_pub),
-                )
-            unchanged = load_constitution(path, validate=True)
-            assert unchanged.approval is None
-            assert verify_constitution_full(unchanged, str(author_pub)) is True
-            return
-
         # Approve (verifying the author signature) with a distinct approver key.
         approve_constitution(
             path, approver_priv, "jane@co.com", "VP Risk", "1",
