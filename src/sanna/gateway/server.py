@@ -2756,11 +2756,9 @@ class SannaGateway:
         parent_receipts chains to the active session_manifest's full_fingerprint
         so verifiers can reconstruct the anti-enumeration signal.
 
-        The envelope follows the documented anomaly shape (same as the CLI /
-        HTTP interceptors): ``inputs.query`` names the attempted tool and
-        ``inputs.context`` is empty. The suppressed call's ``arguments`` are
-        never recorded, and the tool name in ``inputs.query`` gets the same
-        Section 2.22.5 content_mode treatment as ``attempted_tool``.
+        The query and attempted_tool use the same Section 2.22.5 name
+        treatment. Privacy modes omit arguments. Full recording preserves
+        the existing argument context unless argument redaction is enabled.
         """
         from sanna.middleware import (
             generate_constitution_receipt,
@@ -2784,10 +2782,13 @@ class SannaGateway:
             protected_tool = redact_attempted_field(
                 attempted_tool, self._content_mode,
             )
+            protect_arguments = self._content_mode in ("redacted", "hashes_only") or (
+                self._redaction_config.enabled and "arguments" in self._redaction_config.fields
+            )
             trace_data = build_trace_data(
                 correlation_id=correlation_id,
                 query=f"tools/call name={protected_tool}",
-                context="",
+                context="" if protect_arguments else str(arguments),
                 output="",
             )
             receipt = generate_constitution_receipt(
