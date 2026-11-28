@@ -2,6 +2,22 @@
 
 **Note:** v0.13.x is the first public release series. Earlier version entries document internal pre-release development.
 
+## [1.6.0] - Unreleased (release candidate; not published)
+
+Candidate entry for coordinator consolidation at integration. Version is a
+minor bump because the release carries fingerprint-affecting changes, which
+the versioning rule forbids in a patch release. Protocol (`SPEC_VERSION`) and
+`CHECKS_VERSION` constants are unchanged in this checkout.
+
+#### Changed
+- Package version 1.5.0 -> 1.6.0 (`pyproject.toml`, `src/sanna/version.py`); emitted `tool_version` follows.
+- `sanna-verify --version` and `sanna-verify aarm --version` now report the SDK version instead of the stale independent verifier version `0.3.0`.
+
+#### Docs
+- `docs/deployment-tiers.md`: verifier-first staging guidance for the Python `sanna-verify` reader before any writer rollout.
+
+---
+
 ## [1.5.0] - 2026-06-09
 
 ### 2026-06-08 (SAN-795)

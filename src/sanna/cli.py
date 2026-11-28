@@ -118,7 +118,9 @@ def main_generate():
 # VERIFY CLI
 # =============================================================================
 
-VERIFIER_VERSION = "0.3.0"
+# The verifier ships inside the SDK package; report the SDK version so an
+# operator can confirm the installed artifact with `sanna-verify --version`.
+VERIFIER_VERSION = TOOL_VERSION
 
 
 # =============================================================================

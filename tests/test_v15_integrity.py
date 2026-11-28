@@ -22,7 +22,7 @@ AGENT_IDENTITY = {"agent_session_id": "test-session-abc123"}
 def test_sdk_constants():
     assert SPEC_VERSION == "1.5"
     assert CHECKS_VERSION == "10"
-    assert __version__ == "1.5.0"
+    assert __version__ == "1.6.0"
 
 
 def test_cv10_receipt_emitted_with_agent_identity():
@@ -37,7 +37,7 @@ def test_cv10_receipt_emitted_with_agent_identity():
     assert d["checks_version"] == "10"
     assert d["spec_version"] == "1.5"
     assert d["agent_identity"] == AGENT_IDENTITY
-    assert d["tool_version"] == "1.5.0"
+    assert d["tool_version"] == __version__ == "1.6.0"
 
 
 def test_cv10_receipt_verifies():
