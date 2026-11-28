@@ -62,6 +62,21 @@ class BundleVerificationResult:
     anchor (regardless of whether the bundle's key_ids passed the anchor
     check). False when no anchor was supplied (verdict is self-consistent
     only)."""
+    warnings: list[str] = field(default_factory=list)
+    """Non-fatal standalone receipt verification notices (legacy protocol
+    versions, redacted fields, omitted ``hashes_only`` content). They do not
+    affect ``valid``; they are also echoed in the "Receipt schema" detail."""
+
+
+# Standalone ``verify_receipt`` diagnostics that the bundle reports through its
+# own dedicated step and therefore must not be duplicated by step 2.
+_STANDALONE_FINGERPRINT_ERROR_PREFIXES = (
+    "Fingerprint mismatch:",           # bundle step 3 reports the mismatch
+    "Fingerprint computation failed",  # bundle step 3 reports the error
+)
+# The bundle verifies the receipt->constitution binding itself (steps 4-5), so
+# the standalone "no constitution supplied" notice does not apply.
+_STANDALONE_CHAIN_SKIPPED_WARNING_PREFIX = "Constitution chain NOT verified"
 
 
 # =============================================================================
@@ -272,7 +287,10 @@ def verify_bundle(
     Runs seven verification steps plus an optional trust anchor check:
 
     1. **Bundle structure** - required files present in the zip.
-    2. **Receipt schema** - receipt validates against JSON schema.
+    2. **Receipt schema** - receipt validates against JSON schema and passes
+       standalone ``verify_receipt`` (content hashes, redaction/privacy
+       claims, status and count consistency). Standalone failures fail this
+       step; standalone warnings are kept on ``warnings``.
     3. **Receipt fingerprint** - deterministic fingerprint matches.
     4. **Constitution signature** - Ed25519 signature valid.
     5. **Provenance chain** - receipt->constitution binding intact.
@@ -312,6 +330,7 @@ def verify_bundle(
 
     checks: list[BundleCheck] = []
     errors: list[str] = []
+    result_warnings: list[str] = []
     receipt_summary: Optional[dict] = None
     trust_anchored: bool = False
 
@@ -492,19 +511,48 @@ def verify_bundle(
         schema = load_schema()
         receipt_result = _verify_receipt(receipt, schema)
 
+        # Surface every standalone warning (legacy/informational notices,
+        # redacted fields, omitted hashes_only content) except the
+        # chain-not-supplied notice, which steps 4-5 make inapplicable.
+        receipt_warnings = [
+            w for w in receipt_result.warnings
+            if not w.startswith(_STANDALONE_CHAIN_SKIPPED_WARNING_PREFIX)
+        ]
+        result_warnings.extend(receipt_warnings)
+        warning_note = (
+            "; WARNING: " + "; ".join(receipt_warnings) if receipt_warnings else ""
+        )
+
         if receipt_result.valid:
             checks.append(BundleCheck(
                 "Receipt schema", True,
-                "Schema valid, fingerprint intact, status consistent",
+                "Schema valid, fingerprint intact, status consistent" + warning_note,
             ))
+        elif receipt_result.exit_code == 2:
+            detail = "; ".join(receipt_result.errors)
+            checks.append(BundleCheck("Receipt schema", False, detail))
+            errors.extend(receipt_result.errors)
         else:
-            # Distinguish schema vs fingerprint vs other
-            if receipt_result.exit_code == 2:
-                detail = "; ".join(receipt_result.errors)
-                checks.append(BundleCheck("Receipt schema", False, detail))
-                errors.extend(receipt_result.errors)
+            # Schema passed but standalone verification failed (content hash,
+            # redaction/privacy claim, status/count consistency, hash format,
+            # required fields...). The bundle verdict must be at least as
+            # strict as standalone verification of the same receipt bytes.
+            # Fingerprint diagnostics are reported once, by step 3.
+            standalone_errors = [
+                e for e in receipt_result.errors
+                if not e.startswith(_STANDALONE_FINGERPRINT_ERROR_PREFIXES)
+            ]
+            if standalone_errors:
+                checks.append(BundleCheck(
+                    "Receipt schema", False,
+                    "Schema valid; receipt verification failed: "
+                    + "; ".join(standalone_errors) + warning_note,
+                ))
+                errors.extend(standalone_errors)
             else:
-                checks.append(BundleCheck("Receipt schema", True, "Schema valid"))
+                checks.append(BundleCheck(
+                    "Receipt schema", True, "Schema valid" + warning_note,
+                ))
 
         # ---- Step 3: Receipt fingerprint ----
         from .verify import verify_fingerprint
@@ -694,6 +742,7 @@ def verify_bundle(
         receipt_summary=receipt_summary,
         errors=errors,
         trust_anchored=trust_anchored,
+        warnings=result_warnings,
     )
 
 

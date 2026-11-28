@@ -1109,6 +1109,7 @@ def main_verify_bundle():
                 ],
                 "receipt_summary": result.receipt_summary,
                 "errors": result.errors,
+                "warnings": result.warnings,
             }
             print(json.dumps(output, indent=2))
         else:
@@ -1121,6 +1122,8 @@ def main_verify_bundle():
                 elif not check.passed:
                     line += f" — {check.detail}"
                 print(line)
+            for warning in result.warnings:
+                print(f"  ! WARNING: {warning}")
 
             print()
             verdict = "VALID" if result.valid else "INVALID"
