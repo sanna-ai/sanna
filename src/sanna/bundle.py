@@ -565,6 +565,24 @@ def verify_bundle(
             # Fallback to first .pub file
             receipt_pub_key_path = str(pub_key_files[0])
 
+        # One receipt canonicalization profile for every receipt evidence check
+        # below (standalone verification, fingerprint, signature); never a mix.
+        # Only receipts whose property-name order differs between profiles
+        # need selection. The bundled key only chooses which encoding is
+        # recomputed; it confers no trust (step 8 anchors trust).
+        from .hashing import RECEIPT_PROFILE_CANONICAL, receipt_key_orders_diverge
+        from .verify import select_receipt_profile
+        receipt_profile = RECEIPT_PROFILE_CANONICAL
+        if receipt_key_orders_diverge(receipt):
+            selection_key = None
+            if sig_block.get("signature"):
+                from .crypto import load_public_key as _load_public_key
+                try:
+                    selection_key = _load_public_key(receipt_pub_key_path)
+                except (ValueError, TypeError, OSError):
+                    selection_key = None
+            receipt_profile = select_receipt_profile(receipt, selection_key)
+
         # ---- Step 2: Receipt schema ----
         from .verify import load_schema, verify_receipt as _verify_receipt
         schema = load_schema()
@@ -579,6 +597,7 @@ def verify_bundle(
         )
         receipt_result = _verify_receipt(
             receipt, schema, public_key_path=trusted_receipt_key,
+            receipt_profile=receipt_profile,
         )
 
         # Surface every standalone warning (legacy/informational notices,
@@ -632,7 +651,9 @@ def verify_bundle(
         from .verify import verify_fingerprint
         _fp_error = False
         try:
-            fp_match, fp_computed, fp_expected = verify_fingerprint(receipt)
+            fp_match, fp_computed, fp_expected = verify_fingerprint(
+                receipt, profile=receipt_profile,
+            )
         except (TypeError, ValueError) as e:
             checks.append(BundleCheck(
                 "Receipt fingerprint", False,
@@ -722,11 +743,13 @@ def verify_bundle(
             ))
 
         # ---- Step 6: Receipt signature ----
-        from .crypto import verify_receipt_signature
+        from .crypto import _verify_receipt_with_key, load_public_key
         sig_block = receipt.get("receipt_signature")
         if sig_block and sig_block.get("signature"):
             try:
-                receipt_sig_valid = verify_receipt_signature(receipt, receipt_pub_key_path)
+                receipt_sig_valid = _verify_receipt_with_key(
+                    receipt, load_public_key(receipt_pub_key_path), receipt_profile,
+                )
             except (ValueError, TypeError, OSError):
                 receipt_sig_valid = False
 

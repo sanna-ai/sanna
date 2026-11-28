@@ -134,3 +134,123 @@ def hash_text(s: str, truncate: int = 64) -> str:
 def hash_obj(obj: Any, truncate: int = 64) -> str:
     """Hash canonicalized JSON object."""
     return sha256_hex(canonical_json_bytes(obj), truncate)
+
+
+# =============================================================================
+# RECEIPT CANONICALIZATION PROFILES
+# =============================================================================
+#
+# Receipt evidence (context_hash / output_hash, the short and full
+# fingerprints and the Ed25519 receipt signature) is computed over Sanna
+# Canonical JSON (spec section 3.1). Object property names are ordered by the
+# byte-wise comparison of their UTF-8 encodings, which for valid Unicode is
+# exactly Unicode scalar (code point) order -- Python ``str`` ordering, i.e.
+# what ``canonical_json_bytes`` emits. Ordering is lexical for every name,
+# including integer-looking names ("10" < "9"), and applies recursively to
+# nested objects; array order is preserved. Every new receipt is written in
+# this profile.
+#
+# Historic TypeScript SDK receipts were produced with RFC 8785 JCS, which
+# orders property names by UTF-16 code units. The two orders differ only when
+# one name has a supplementary-plane character (UTF-16 surrogate pair,
+# 0xD800-0xDBFF) where another has a character in U+E000..U+FFFF. That legacy
+# profile is recognised for receipt verification. No new receipt is written
+# in it: the public receipt signer uses it only to re-sign a copy of existing
+# evidence whose stored content hashes and fingerprints require it (see
+# ``sanna.crypto._receipt_signing_profile``). It does not apply to
+# constitutions, approvals or ``hash_obj``.
+
+#: Spec section 3.1 receipt encoding (UTF-8 byte / code point order).
+RECEIPT_PROFILE_CANONICAL = "sanna-canonical-utf8"
+
+#: Historic TypeScript JCS receipt encoding (UTF-16 code-unit order).
+RECEIPT_PROFILE_LEGACY_TS_UTF16 = "legacy-ts-jcs-utf16"
+
+RECEIPT_PROFILES = (RECEIPT_PROFILE_CANONICAL, RECEIPT_PROFILE_LEGACY_TS_UTF16)
+
+
+def _utf16_code_unit_key(name: str) -> bytes:
+    # Big-endian UTF-16 bytes compare exactly like UTF-16 code-unit sequences.
+    # Raises UnicodeEncodeError (a ValueError) for lone surrogates.
+    return name.encode("utf-16-be")
+
+
+def _order_keys_utf16(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        for key in obj:
+            if not isinstance(key, str):
+                raise TypeError(
+                    f"Legacy receipt profile requires string property names, got {key!r}"
+                )
+        return {
+            key: _order_keys_utf16(obj[key])
+            for key in sorted(obj, key=_utf16_code_unit_key)
+        }
+    if isinstance(obj, (list, tuple)):
+        return [_order_keys_utf16(v) for v in obj]
+    return obj
+
+
+def receipt_canonical_json_bytes(
+    obj: Any, profile: str = RECEIPT_PROFILE_CANONICAL,
+) -> bytes:
+    """Encode receipt material under a receipt canonicalization profile.
+
+    ``RECEIPT_PROFILE_CANONICAL`` is byte-identical to
+    :func:`canonical_json_bytes`. ``RECEIPT_PROFILE_LEGACY_TS_UTF16`` differs
+    only in property-name order (UTF-16 code units, recursively); scalar,
+    string-escaping, float and array semantics are the same.
+    """
+    if profile == RECEIPT_PROFILE_CANONICAL:
+        return canonical_json_bytes(obj)
+    if profile != RECEIPT_PROFILE_LEGACY_TS_UTF16:
+        raise ValueError(f"Unknown receipt canonicalization profile: {profile!r}")
+    ordered = _order_keys_utf16(normalize_floats(obj))
+    return json.dumps(
+        ordered,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+
+def hash_receipt_obj(
+    obj: Any, truncate: int = 64, profile: str = RECEIPT_PROFILE_CANONICAL,
+) -> str:
+    """``hash_obj`` for receipt evidence under an explicit profile."""
+    return sha256_hex(receipt_canonical_json_bytes(obj, profile), truncate)
+
+
+def receipt_key_orders_diverge(obj: Any) -> bool:
+    """True iff some object in *obj* orders its property names differently
+    under the legacy UTF-16 profile than under the canonical UTF-8 profile.
+
+    When this is False both profiles produce identical bytes for *obj* (and
+    every sub-tree), so a legacy re-check can never change an outcome.
+    Names that are not valid Unicode never select the legacy profile.
+
+    The walk visits each supported container (dict, list, tuple) at most
+    once, so it terminates on shared or accidentally cyclic programmatic
+    input (which no JSON document can contain).
+    """
+    stack = [obj]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (dict, list, tuple)):
+            if id(cur) in seen:
+                continue
+            seen.add(id(cur))
+        if isinstance(cur, dict):
+            names = [k for k in cur if isinstance(k, str)]
+            if len(names) > 1 and any(
+                ord(ch) > 0xFFFF for name in names for ch in name
+            ):
+                try:
+                    if sorted(names) != sorted(names, key=_utf16_code_unit_key):
+                        return True
+                except UnicodeEncodeError:
+                    pass
+            stack.extend(cur.values())
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return False

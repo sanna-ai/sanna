@@ -20,7 +20,16 @@ from typing import Optional
 from jsonschema import validate, ValidationError
 
 from .fingerprint import compute_fingerprints
-from .hashing import hash_text, hash_obj, EMPTY_HASH
+from .hashing import (
+    hash_text,
+    hash_obj,
+    hash_receipt_obj,
+    receipt_key_orders_diverge,
+    EMPTY_HASH,
+    RECEIPT_PROFILE_CANONICAL,
+    RECEIPT_PROFILE_LEGACY_TS_UTF16,
+    RECEIPT_PROFILES,
+)
 from .utils.safe_json import safe_json_loads, safe_json_load
 
 # Statuses that represent non-evaluated checks (excluded from pass/fail counting)
@@ -259,26 +268,126 @@ def verify_schema(receipt: dict, schema: dict | None) -> list:
     return errors
 
 
-def verify_fingerprint(receipt: dict) -> tuple:
+#: Warning attached when a receipt's evidence holds under the historic
+#: TypeScript JCS property order rather than Sanna Canonical JSON.
+LEGACY_TS_UTF16_PROFILE_WARNING = (
+    "LEGACY_TS_UTF16_CANONICALIZATION: receipt evidence is checked under the "
+    "historic TypeScript JCS property order (UTF-16 code units), which differs "
+    "from Sanna Canonical JSON (UTF-8 byte order) for this receipt's property "
+    "names. Content hashes, short/full fingerprints and (when a key is "
+    "supplied) the Ed25519 signature are all checked under that one profile."
+)
+
+
+def _receipt_integrity_holds(receipt: dict, profile: str) -> bool:
+    """Content hashes and short/full fingerprint all hold under ``profile``."""
+    try:
+        content_errors, _ = verify_content_hashes(receipt, profile=profile)
+        if content_errors:
+            return False
+        matches, _, _ = verify_fingerprint(receipt, profile=profile)
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return bool(matches)
+
+
+def select_receipt_profile(receipt: dict, public_key=None) -> str:
+    """Select the single canonicalization profile governing a receipt.
+
+    Every content hash, both fingerprints and the Ed25519 signature of a
+    receipt are verified under the profile returned here; outcomes are never
+    combined across profiles. Receipts whose objects order property names
+    identically under both profiles (all ordinary receipts) take the
+    canonical profile without further work. Otherwise, in order:
+
+    1. a profile under which content hashes, fingerprints and (if
+       ``public_key``, a loaded Ed25519 key, is given) the signature all hold,
+       canonical first;
+    2. with a key, a profile under which the signature verifies, so integrity
+       failures are reported against what the key actually signed;
+    3. a profile under which content hashes and fingerprints hold, so a
+       signature failure is reported against intact content;
+    4. the canonical profile.
+
+    The choice relies only on recomputed evidence, never on issuer, SDK or
+    ordering labels carried by the receipt.
+    """
+    if not receipt_key_orders_diverge(receipt):
+        return RECEIPT_PROFILE_CANONICAL
+
+    integrity: dict = {}
+    signed: dict = {}
+    for profile in RECEIPT_PROFILES:
+        integrity[profile] = _receipt_integrity_holds(receipt, profile)
+        if public_key is None:
+            if integrity[profile]:
+                return profile
+            continue
+        from .crypto import _verify_receipt_with_key
+        signed[profile] = _verify_receipt_with_key(receipt, public_key, profile)
+        if integrity[profile] and signed[profile]:
+            return profile
+    for outcomes in (signed, integrity):
+        for profile in RECEIPT_PROFILES:
+            if outcomes.get(profile):
+                return profile
+    return RECEIPT_PROFILE_CANONICAL
+
+
+def _load_receipt_public_key(public_key_path, public_key_pem):
+    """Load the caller's receipt key (path or PEM); ``None`` if neither given."""
+    from .crypto import load_public_key, load_public_key_from_pem
+    if public_key_path is not None:
+        return load_public_key(public_key_path)
+    if public_key_pem is not None:
+        return load_public_key_from_pem(public_key_pem)
+    return None
+
+
+def _selection_public_key(receipt: dict, public_key_path, public_key_pem):
+    """Key for profile selection: only for a signed receipt and a loadable key.
+
+    An unloadable key selects as if absent; the signature step then surfaces
+    the key error exactly as before.
+    """
+    sig_block = receipt.get("receipt_signature")
+    if not (isinstance(sig_block, dict) and sig_block.get("signature")):
+        return None
+    try:
+        return _load_receipt_public_key(public_key_path, public_key_pem)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def verify_fingerprint(receipt: dict, profile: Optional[str] = None) -> tuple:
     """
     Verify receipt_fingerprint matches recomputed value.
 
     Supports both v0.13.0 (unified 12-field formula) and legacy
     (variable-length) fingerprint formats.
 
+    ``profile`` fixes the receipt canonicalization profile. When omitted the
+    profile is chosen by :func:`select_receipt_profile` (canonical for every
+    receipt whose property-name order is profile-independent).
+
     Returns (matches, computed, expected)
     """
+    if profile is None:
+        profile = select_receipt_profile(receipt)
+
     # Detect v0.13.0 format — use spec_version or full_fingerprint as indicators
     # (correlation_id alone is not sufficient since legacy receipts may also use it)
     is_v013 = "spec_version" in receipt or "full_fingerprint" in receipt
 
     if is_v013:
-        return _verify_fingerprint_v013(receipt)
+        return _verify_fingerprint_v013(receipt, profile)
     else:
-        return _verify_fingerprint_legacy(receipt)
+        return _verify_fingerprint_legacy(receipt, profile)
 
 
-def _verify_fingerprint_v013(receipt: dict) -> tuple:
+def _verify_fingerprint_v013(
+    receipt: dict, profile: str = RECEIPT_PROFILE_CANONICAL,
+) -> tuple:
     """Unified v1.0.0+ fingerprint verification.
 
     Delegates to compute_fingerprints in sanna.fingerprint for the
@@ -286,7 +395,7 @@ def _verify_fingerprint_v013(receipt: dict) -> tuple:
     computed against the receipt's claimed values and returning the
     (matches, computed, expected) tuple.
     """
-    result = compute_fingerprints(receipt)
+    result = compute_fingerprints(receipt, profile)
     if result is None:
         return (False, "", "")
     expected_short = receipt.get("receipt_fingerprint", "")
@@ -297,8 +406,13 @@ def _verify_fingerprint_v013(receipt: dict) -> tuple:
     return (matches, result.receipt_fingerprint, expected_short)
 
 
-def _verify_fingerprint_legacy(receipt: dict) -> tuple:
+def _verify_fingerprint_legacy(
+    receipt: dict, profile: str = RECEIPT_PROFILE_CANONICAL,
+) -> tuple:
     """Legacy fingerprint verification (variable-length formula)."""
+    def hash_obj(obj, truncate: int = 64) -> str:
+        return hash_receipt_obj(obj, truncate, profile)
+
     correlation_id = receipt.get("correlation_id", "")
     context_hash = receipt.get("context_hash", "")
     output_hash = receipt.get("output_hash", "")
@@ -926,10 +1040,14 @@ def _check_hashes_only_attribution(
     return errors, warnings
 
 
-def verify_content_hashes(receipt: dict) -> tuple[list, list]:
+def verify_content_hashes(
+    receipt: dict, profile: str = RECEIPT_PROFILE_CANONICAL,
+) -> tuple[list, list]:
     """Verify context_hash and output_hash match actual content.
 
-    Auto-detects hash length (16-hex legacy or 64-hex v0.13.0+).
+    Auto-detects hash length (16-hex legacy or 64-hex v0.13.0+). ``inputs``
+    and ``outputs`` are encoded under the receipt canonicalization
+    ``profile`` (``verify_receipt`` passes the one profile it selected).
 
     When a receipt contains redaction markers (SEC-1), the verifier
     hashes the marker-bearing ``inputs``/``outputs`` as-is (since the
@@ -957,11 +1075,11 @@ def verify_content_hashes(receipt: dict) -> tuple[list, list]:
     # Detect hash length from stored hashes
     truncate = 16 if len(stored_context_hash) == 16 else 64
 
-    computed_context_hash = hash_obj(inputs, truncate=truncate)
+    computed_context_hash = hash_receipt_obj(inputs, truncate, profile)
     if computed_context_hash != stored_context_hash:
         errors.append(f"context_hash mismatch: computed {computed_context_hash}, stored {stored_context_hash} (inputs may have been tampered)")
 
-    computed_output_hash = hash_obj(outputs, truncate=truncate)
+    computed_output_hash = hash_receipt_obj(outputs, truncate, profile)
     if computed_output_hash != stored_output_hash:
         errors.append(f"output_hash mismatch: computed {computed_output_hash}, stored {stored_output_hash} (outputs may have been tampered)")
 
@@ -1237,6 +1355,8 @@ def verify_receipt(
     constitution_path: str | None = None,
     constitution_public_key_path: str | None = None,
     approver_public_key_path: str | None = None,
+    *,
+    receipt_profile: str | None = None,
 ) -> VerificationResult:
     """
     Full receipt verification.
@@ -1253,6 +1373,10 @@ def verify_receipt(
         constitution_path: Path to the constitution YAML file.
         constitution_public_key_path: Path to the constitution signing public key.
         approver_public_key_path: Path to the approver public key.
+        receipt_profile: Canonicalization profile already selected by the
+            caller with :func:`select_receipt_profile` (e.g. a bundle that
+            verifies fingerprint and signature separately). Omit to let this
+            function select it.
 
     Exit codes:
       0 = valid
@@ -1343,8 +1467,24 @@ def verify_receipt(
     hash_errors = verify_hash_format(receipt)
     errors.extend(hash_errors)
 
+    # 2a. One canonicalization profile governs the content hashes, both
+    # fingerprints and the signature. Only receipts whose property-name order
+    # differs between profiles need selection (canonical first, then the
+    # historic TypeScript UTF-16 order).
+    if not receipt_key_orders_diverge(receipt):
+        receipt_profile = RECEIPT_PROFILE_CANONICAL
+    elif receipt_profile is None:
+        receipt_profile = select_receipt_profile(
+            receipt,
+            _selection_public_key(receipt, public_key_path, public_key_pem),
+        )
+    if receipt_profile == RECEIPT_PROFILE_LEGACY_TS_UTF16:
+        warnings.append(LEGACY_TS_UTF16_PROFILE_WARNING)
+
     # 2b. Content hash verification (detects content tampering)
-    content_hash_errors, content_hash_warnings = verify_content_hashes(receipt)
+    content_hash_errors, content_hash_warnings = verify_content_hashes(
+        receipt, profile=receipt_profile,
+    )
     warnings.extend(content_hash_warnings)
     if content_hash_errors:
         errors.extend(content_hash_errors)
@@ -1431,7 +1571,9 @@ def verify_receipt(
 
     # 3. Fingerprint verification
     try:
-        fp_match, fp_computed, fp_expected = verify_fingerprint(receipt)
+        fp_match, fp_computed, fp_expected = verify_fingerprint(
+            receipt, profile=receipt_profile,
+        )
     except (TypeError, ValueError) as e:
         return VerificationResult(
             valid=False, exit_code=3,
@@ -1462,11 +1604,12 @@ def verify_receipt(
         if not sig_block:
             errors.append("Receipt has no signature but a public key was provided")
         else:
-            from .crypto import verify_receipt_signature, verify_receipt_signature_from_pem
-            if public_key_path is not None:
-                sig_valid = verify_receipt_signature(receipt, public_key_path)
-            else:
-                sig_valid = verify_receipt_signature_from_pem(receipt, public_key_pem)
+            from .crypto import _verify_receipt_with_key
+            sig_valid = _verify_receipt_with_key(
+                receipt,
+                _load_receipt_public_key(public_key_path, public_key_pem),
+                receipt_profile,
+            )
             if not sig_valid:
                 errors.append("Receipt signature verification FAILED — receipt may have been tampered")
             else:

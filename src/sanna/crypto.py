@@ -32,7 +32,15 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
-from .hashing import canonical_json_bytes
+from .fingerprint import compute_fingerprints
+from .hashing import (
+    canonical_json_bytes,
+    hash_receipt_obj,
+    receipt_canonical_json_bytes,
+    receipt_key_orders_diverge,
+    RECEIPT_PROFILE_CANONICAL,
+    RECEIPT_PROFILE_LEGACY_TS_UTF16,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -397,12 +405,98 @@ def verify_constitution_full(
 # RECEIPT SIGNING (v0.6.3: metadata-binding)
 # =============================================================================
 
+#: A commitment that cannot be recomputed under a profile (missing or
+#: malformed subject). One shared object, so "unavailable under both
+#: profiles" compares equal and is profile-neutral.
+_COMMITMENT_UNAVAILABLE = object()
+
+
+def _receipt_commitments(receipt: dict, profile: str) -> dict:
+    """Recompute a receipt's stored content and fingerprint commitments.
+
+    Uses the same primitives as the verifier (``hash_receipt_obj`` and
+    ``compute_fingerprints``) under one ``profile``. A commitment whose
+    subject cannot be recomputed is ``_COMMITMENT_UNAVAILABLE``: it is
+    evidence for neither profile. Any genuine encoding error still surfaces
+    from the signing encode that follows.
+    """
+    def recompute(fn):
+        try:
+            return fn()
+        except (TypeError, ValueError, AttributeError):
+            return _COMMITMENT_UNAVAILABLE
+
+    out: dict = {}
+    for field, subject in (("context_hash", "inputs"), ("output_hash", "outputs")):
+        stored = receipt.get(field)
+        truncate = 16 if isinstance(stored, str) and len(stored) == 16 else 64
+        out[field] = recompute(
+            lambda s=subject, t=truncate: hash_receipt_obj(receipt.get(s, {}), t, profile)
+        )
+
+    # Only the v0.13+ fingerprint formula is shared below the verifier; the
+    # pre-v0.13 variable formula is not recomputed here (neutral).
+    if "spec_version" in receipt or "full_fingerprint" in receipt:
+        def fingerprint():
+            pair = compute_fingerprints(receipt, profile)
+            if pair is None:
+                return _COMMITMENT_UNAVAILABLE
+            full = pair.full_fingerprint if receipt.get("full_fingerprint") else None
+            return (pair.receipt_fingerprint, full)
+        out["fingerprint"] = recompute(fingerprint)
+    return out
+
+
+def _stored_commitments(receipt: dict) -> dict:
+    return {
+        "context_hash": receipt.get("context_hash"),
+        "output_hash": receipt.get("output_hash"),
+        "fingerprint": (
+            receipt.get("receipt_fingerprint"),
+            receipt.get("full_fingerprint") or None,
+        ),
+    }
+
+
+def _receipt_signing_profile(signable: dict) -> str:
+    """Canonicalization profile for a new receipt signature.
+
+    Every brand-new receipt is signed in Sanna Canonical JSON (UTF-8 order).
+    The historic TypeScript UTF-16 order is used only when re-signing
+    existing evidence that requires it: the receipt has a property-name order
+    that differs between profiles, and every stored content hash and
+    fingerprint whose recomputation depends on the profile matches the
+    legacy profile and not the canonical one. Canonical wins whenever its
+    commitments fit; incoherent or mixed evidence is signed canonically (it
+    stays invalid, exactly as before). The decision uses recomputed evidence
+    only, never producer or SDK labels, so the signature is always over the
+    same profile as the receipt's commitments.
+    """
+    if not receipt_key_orders_diverge(signable):
+        return RECEIPT_PROFILE_CANONICAL
+    canonical = _receipt_commitments(signable, RECEIPT_PROFILE_CANONICAL)
+    legacy = _receipt_commitments(signable, RECEIPT_PROFILE_LEGACY_TS_UTF16)
+    stored = _stored_commitments(signable)
+    dependent = [name for name in canonical if canonical[name] != legacy[name]]
+    if not dependent or all(stored[n] == canonical[n] for n in dependent):
+        return RECEIPT_PROFILE_CANONICAL
+    if all(stored[n] == legacy[n] for n in dependent):
+        return RECEIPT_PROFILE_LEGACY_TS_UTF16
+    return RECEIPT_PROFILE_CANONICAL
+
+
 def _sign_receipt_with_key(
     receipt_dict: dict,
     private_key: Ed25519PrivateKey,
     signed_by: Optional[str] = None,
 ) -> dict:
-    """Core receipt signing with a loaded private key object."""
+    """Core receipt signing with a loaded private key object.
+
+    The signed bytes use the profile chosen by ``_receipt_signing_profile``:
+    Sanna Canonical JSON for every new receipt; the historic TypeScript order
+    only when re-signing a copy of existing legacy evidence whose content
+    hashes and fingerprints were committed in it.
+    """
     import copy
 
     public_key = private_key.public_key()
@@ -419,7 +513,7 @@ def _sign_receipt_with_key(
     signable = copy.deepcopy(receipt_dict)
     signable["receipt_signature"] = sig_block
     signable = sanitize_for_signing(signable)
-    data = canonical_json_bytes(signable)
+    data = receipt_canonical_json_bytes(signable, _receipt_signing_profile(signable))
 
     signature_b64 = sign_bytes(data, private_key)
     sig_block["signature"] = signature_b64
@@ -438,6 +532,12 @@ def sign_receipt(
     v0.6.3: The receipt_signature block is included in the signed material
     with ``signature`` set to ``""`` (placeholder).  This binds the signer
     metadata (key_id, signed_by, signed_at) into the signature.
+
+    New receipts are signed in Sanna Canonical JSON. Re-signing a copy of a
+    historic TypeScript receipt whose content hashes and fingerprints were
+    committed in UTF-16 property order signs in that same order, so the
+    result verifies under one profile. Receipt id, hashes and fingerprints
+    are never rewritten.
     """
     private_key = load_private_key(private_key_path)
     return _sign_receipt_with_key(receipt_dict, private_key, signed_by)
@@ -469,8 +569,17 @@ def sign_receipt_from_pem(
     return _sign_receipt_with_key(receipt_dict, private_key, signed_by)
 
 
-def _verify_receipt_with_key(receipt_dict: dict, public_key: Ed25519PublicKey) -> bool:
-    """Core Ed25519 receipt verification against a loaded key object."""
+def _verify_receipt_with_key(
+    receipt_dict: dict,
+    public_key: Ed25519PublicKey,
+    profile: str = RECEIPT_PROFILE_CANONICAL,
+) -> bool:
+    """Core Ed25519 receipt verification against a loaded key object.
+
+    The signed material is rebuilt exactly as at signing time (placeholder
+    ``signature``, then ``sanitize_for_signing``) and encoded under the one
+    receipt canonicalization ``profile`` given.
+    """
     import copy
 
     sig_block = receipt_dict.get("receipt_signature")
@@ -491,7 +600,7 @@ def _verify_receipt_with_key(receipt_dict: dict, public_key: Ed25519PublicKey) -
     signable["receipt_signature"]["signature"] = ""
     try:
         signable = sanitize_for_signing(signable)
-        data = canonical_json_bytes(signable)
+        data = receipt_canonical_json_bytes(signable, profile)
     except (ValueError, TypeError) as e:
         import logging
         logging.getLogger("sanna.crypto").warning(
@@ -500,6 +609,25 @@ def _verify_receipt_with_key(receipt_dict: dict, public_key: Ed25519PublicKey) -
         return False
 
     return verify_signature(data, signature_b64, public_key)
+
+
+def _verify_receipt_any_profile(receipt_dict: dict, public_key: Ed25519PublicKey) -> bool:
+    """Verify under the canonical profile, then (only when the receipt has an
+    object whose property-name order differs between profiles) under the
+    historic TypeScript UTF-16 profile.
+
+    Both encodings are injective, so either success proves the key signed
+    this exact JSON content. Which profile then governs the receipt's content
+    hashes and fingerprints is decided by ``sanna.verify``; this returns the
+    signature outcome of that same selection.
+    """
+    if _verify_receipt_with_key(receipt_dict, public_key):
+        return True
+    if not receipt_key_orders_diverge(receipt_dict):
+        return False
+    return _verify_receipt_with_key(
+        receipt_dict, public_key, RECEIPT_PROFILE_LEGACY_TS_UTF16,
+    )
 
 
 def verify_receipt_signature(
@@ -518,9 +646,13 @@ def verify_receipt_signature(
         including: missing or empty signature block, key-id mismatch,
         non-canonicalizable data (e.g. non-integer floats), or
         cryptographic verification failure.
+
+    Historic TypeScript receipts whose JCS property order (UTF-16 code
+    units) differs from Sanna Canonical JSON are recognised as well; see
+    ``_verify_receipt_any_profile``.
     """
     public_key = load_public_key(public_key_path)
-    return _verify_receipt_with_key(receipt_dict, public_key)
+    return _verify_receipt_any_profile(receipt_dict, public_key)
 
 
 def verify_receipt_signature_from_pem(
@@ -540,4 +672,4 @@ def verify_receipt_signature_from_pem(
         ValueError: If the PEM is invalid or not an Ed25519 key.
     """
     public_key = load_public_key_from_pem(public_key_pem)
-    return _verify_receipt_with_key(receipt_dict, public_key)
+    return _verify_receipt_any_profile(receipt_dict, public_key)
