@@ -967,8 +967,56 @@ def _is_hashes_only_gateway_call(receipt: dict) -> bool:
     )
 
 
-def _verify_hashes_only_gateway_call(receipt: dict) -> tuple[list, list]:
-    """Verify the ``hashes_only`` gateway call shape.
+#: Ordinary interceptor call events eligible for a declared hashes_only
+#: content omission, keyed by the only enforcement surface that may emit them.
+_INTERCEPTOR_CALL_EVENT_TYPES: dict[str, frozenset[str]] = {
+    "cli_interceptor": frozenset({
+        "cli_invocation_allowed", "cli_invocation_halted", "cli_invocation_escalated",
+    }),
+    "http_interceptor": frozenset({
+        "api_invocation_allowed", "api_invocation_halted", "api_invocation_escalated",
+    }),
+}
+
+
+def _is_hashes_only_interceptor_call(receipt: dict) -> bool:
+    """Return ``True`` for an ordinary interceptor call labeled ``hashes_only``.
+
+    Only ``cli_invocation_{allowed,halted,escalated}`` on ``cli_interceptor``
+    and ``api_invocation_{allowed,halted,escalated}`` on ``http_interceptor``.
+    """
+    surface = receipt.get("enforcement_surface")
+    event_type = receipt.get("event_type")
+    if not isinstance(surface, str) or not isinstance(event_type, str):
+        return False
+    events = _INTERCEPTOR_CALL_EVENT_TYPES.get(surface)
+    return (
+        receipt.get("content_mode") == "hashes_only"
+        and events is not None
+        and event_type in events
+    )
+
+
+def _is_declared_hashes_only_interceptor_call(receipt: dict) -> bool:
+    """An in-scope interceptor call carrying the exact interceptor declaration.
+
+    Interceptor receipts without the declaration (legacy, including historic
+    receipts labeled ``hashes_only`` that retain content) keep the ordinary
+    content-hash recompute. A malformed declaration also keeps the recompute
+    and is rejected by ``_check_hashes_only_attribution``.
+    """
+    if not _is_hashes_only_interceptor_call(receipt):
+        return False
+    present, declaration = _content_omission_declaration(
+        receipt, _INTERCEPTOR_OMISSION_NAMESPACE,
+    )
+    return present and _is_exact_content_omission(declaration)
+
+
+def _verify_hashes_only_gateway_call(
+    receipt: dict, label: str = "gateway",
+) -> tuple[list, list]:
+    """Verify the ``hashes_only`` call shape (gateway, or declared interceptor).
 
     The emitter stores empty ``inputs`` / ``outputs`` objects and preserves the
     original ``context_hash`` / ``output_hash``. There is no content to rehash,
@@ -982,7 +1030,7 @@ def _verify_hashes_only_gateway_call(receipt: dict) -> tuple[list, list]:
     outputs = receipt.get("outputs", {})
     if not (isinstance(inputs, dict) and not inputs and isinstance(outputs, dict) and not outputs):
         errors.append(
-            "content_mode='hashes_only' gateway call carries raw inputs/outputs "
+            f"content_mode='hashes_only' {label} call carries raw inputs/outputs "
             "(expected empty objects with preserved context_hash/output_hash)"
         )
     for field in ("context_hash", "output_hash"):
@@ -1011,15 +1059,23 @@ _HASHES_ONLY_CONTENT_OMISSION: dict = {
 }
 
 
-def _content_omission_declaration(receipt: dict) -> tuple[bool, object]:
-    """Return ``(present, value)`` for the com.sanna.gateway content_omission entry."""
+_GATEWAY_OMISSION_NAMESPACE = "com.sanna.gateway"
+# The TypeScript CLI / HTTP interceptor writers record the same exact
+# declaration at extensions["com.sanna.interceptor"]["content_omission"].
+_INTERCEPTOR_OMISSION_NAMESPACE = "com.sanna.interceptor"
+
+
+def _content_omission_declaration(
+    receipt: dict, namespace: str = _GATEWAY_OMISSION_NAMESPACE,
+) -> tuple[bool, object]:
+    """Return ``(present, value)`` for ``extensions[namespace].content_omission``."""
     extensions = receipt.get("extensions")
     if not isinstance(extensions, dict):
         return False, None
-    gateway_ext = extensions.get("com.sanna.gateway")
-    if not isinstance(gateway_ext, dict) or "content_omission" not in gateway_ext:
+    ns_ext = extensions.get(namespace)
+    if not isinstance(ns_ext, dict) or "content_omission" not in ns_ext:
         return False, None
-    return True, gateway_ext["content_omission"]
+    return True, ns_ext["content_omission"]
 
 
 def _is_exact_content_omission(value: object) -> bool:
@@ -1038,6 +1094,54 @@ def _is_stripped_hashes_only_gateway_call(receipt: dict) -> bool:
     inputs = receipt.get("inputs")
     outputs = receipt.get("outputs")
     return isinstance(inputs, dict) and not inputs and isinstance(outputs, dict) and not outputs
+
+
+def _omission_malformed_error(namespace: str) -> str:
+    return (
+        "HASHES_ONLY_OMISSION_DECLARATION_MALFORMED: "
+        f"extensions['{namespace}'].content_omission must be exactly "
+        "{content_mode: 'hashes_only', omitted_paths: ['inputs', 'outputs'], "
+        "retained_digests: ['context_hash', 'output_hash'], "
+        "independently_rehashable: false}"
+    )
+
+
+def _is_stripped_hashes_only_interceptor_call(receipt: dict) -> bool:
+    if not _is_hashes_only_interceptor_call(receipt):
+        return False
+    inputs = receipt.get("inputs")
+    outputs = receipt.get("outputs")
+    return isinstance(inputs, dict) and not inputs and isinstance(outputs, dict) and not outputs
+
+
+def _check_interceptor_omission_attribution(receipt: dict) -> tuple[list[str], list[str]]:
+    """Attribute an interceptor hashes_only omission (declaration only).
+
+    Interceptors have no legacy signature fallback: a receipt without the
+    ``com.sanna.interceptor`` declaration is a legacy receipt verified by the
+    ordinary content-hash recompute, so there is nothing to attribute.
+    """
+    present, declaration = _content_omission_declaration(
+        receipt, _INTERCEPTOR_OMISSION_NAMESPACE,
+    )
+    if not present:
+        return [], []
+    if not _is_exact_content_omission(declaration):
+        return [_omission_malformed_error(_INTERCEPTOR_OMISSION_NAMESPACE)], []
+    if not _is_stripped_hashes_only_interceptor_call(receipt):
+        return [
+            "HASHES_ONLY_OMISSION_DECLARATION_MISMATCH: "
+            "extensions['com.sanna.interceptor'].content_omission is declared but "
+            "the receipt is not a content_mode='hashes_only' "
+            "cli_invocation_{allowed,halted,escalated} cli_interceptor or "
+            "api_invocation_{allowed,halted,escalated} http_interceptor call "
+            "receipt with empty inputs/outputs (claim/state mismatch)"
+        ], []
+    return [], [
+        "HASHES_ONLY_OMISSION_DECLARED: content omission attributed by the "
+        "fingerprint-bound extensions['com.sanna.interceptor'].content_omission "
+        "declaration; context_hash/output_hash were not independently recomputed"
+    ]
 
 
 def _check_hashes_only_attribution(
@@ -1060,20 +1164,28 @@ def _check_hashes_only_attribution(
     hashes_only gateway call, is rejected regardless of signature. In every
     accepted case the retained digests are reported as not independently
     recomputed (see ``_verify_hashes_only_gateway_call``).
+
+    Ordinary CLI / HTTP interceptor calls are attributed only by the exact
+    ``extensions["com.sanna.interceptor"].content_omission`` declaration
+    (``_check_interceptor_omission_attribution``). Each namespace attributes
+    only its own surface: a gateway declaration on an interceptor receipt, or
+    an interceptor declaration on a gateway receipt, is a mismatch.
     """
+    errors, warnings = _check_gateway_omission_attribution(receipt, signature_verified)
+    i_errors, i_warnings = _check_interceptor_omission_attribution(receipt)
+    return errors + i_errors, warnings + i_warnings
+
+
+def _check_gateway_omission_attribution(
+    receipt: dict, signature_verified: bool,
+) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
     present, declaration = _content_omission_declaration(receipt)
     stripped = _is_stripped_hashes_only_gateway_call(receipt)
 
     if present and not _is_exact_content_omission(declaration):
-        errors.append(
-            "HASHES_ONLY_OMISSION_DECLARATION_MALFORMED: "
-            "extensions['com.sanna.gateway'].content_omission must be exactly "
-            "{content_mode: 'hashes_only', omitted_paths: ['inputs', 'outputs'], "
-            "retained_digests: ['context_hash', 'output_hash'], "
-            "independently_rehashable: false}"
-        )
+        errors.append(_omission_malformed_error(_GATEWAY_OMISSION_NAMESPACE))
         return errors, warnings
     if present and not stripped:
         errors.append(
@@ -1123,14 +1235,20 @@ def verify_content_hashes(
     receipt was signed with markers in place) and reports which fields
     are redacted in the warnings list.
 
-    A ``content_mode='hashes_only'`` gateway call receipt carries no content
-    and is handled by ``_verify_hashes_only_gateway_call`` instead.
+    A ``content_mode='hashes_only'`` gateway call receipt, or an ordinary
+    CLI / HTTP interceptor call carrying the exact fingerprint-bound
+    ``extensions["com.sanna.interceptor"].content_omission`` declaration,
+    carries no content and is handled by ``_verify_hashes_only_gateway_call``
+    instead. Interceptor receipts without that declaration are recomputed
+    ordinarily.
 
     Returns:
         ``(errors, warnings)`` — two lists of strings.
     """
     if _is_hashes_only_gateway_call(receipt):
         return _verify_hashes_only_gateway_call(receipt)
+    if _is_declared_hashes_only_interceptor_call(receipt):
+        return _verify_hashes_only_gateway_call(receipt, label="interceptor")
 
     errors: list[str] = []
     warnings: list[str] = []
