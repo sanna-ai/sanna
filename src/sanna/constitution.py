@@ -1389,6 +1389,30 @@ def _identity_dict(identity: AgentIdentity) -> dict:
     return d
 
 
+def coherence_threshold_basis_points(score_threshold) -> int:
+    """Return the canonical integer basis-point form of a coherence threshold.
+
+    This is the exact value that is hashed and signed for
+    ``glc_005_llm_coherence.score_threshold`` (0.0-1.0 -> 0-10000, using
+    Python ``round`` semantics).  Enforcement MUST use the same quantization
+    so that two policies with equal signed basis points can never evaluate
+    against different thresholds.
+    """
+    return int(round(score_threshold * 10000))
+
+
+def effective_coherence_threshold(score_threshold) -> float:
+    """Return the threshold actually enforced for a coherence score.
+
+    Derived solely from :func:`coherence_threshold_basis_points`, i.e. the
+    signed basis-point value.  For thresholds with at most four decimal
+    places (all legitimate existing policies) this is the identical float,
+    so enforcement is unchanged; sub-basis-point precision that the
+    signature cannot represent is not honoured.
+    """
+    return coherence_threshold_basis_points(score_threshold) / 10000
+
+
 def _reasoning_check_to_dict(name: str, check: GLCCheckConfig, *, for_signing: bool = False) -> dict:
     """Serialize a single reasoning check config to a plain dict.
 
@@ -1398,7 +1422,7 @@ def _reasoning_check_to_dict(name: str, check: GLCCheckConfig, *, for_signing: b
     d = asdict(check)
     canonical = _normalize_check_key(name)
     if for_signing and canonical == "glc_005_llm_coherence" and isinstance(check, GLCLLMCoherenceConfig):
-        d["score_threshold"] = int(round(check.score_threshold * 10000))
+        d["score_threshold"] = coherence_threshold_basis_points(check.score_threshold)
     return d
 
 

@@ -16,7 +16,11 @@ import logging
 import time
 from dataclasses import asdict
 
-from sanna.constitution import Constitution
+from sanna.constitution import (
+    Constitution,
+    coherence_threshold_basis_points,
+    effective_coherence_threshold,
+)
 from sanna.gateway.receipt_v2 import GatewayCheckResult, ReasoningEvaluation
 from .checks import (
     JustificationPresenceCheck,
@@ -290,12 +294,17 @@ class ReasoningPipeline:
                     constitution_context=constitution_context,
                 )
 
-                passed = judge_result.score >= score_threshold
+                # Enforce the signed basis-point threshold, not raw float
+                # precision the constitution signature cannot represent.
+                threshold_bp = coherence_threshold_basis_points(score_threshold)
+                passed = judge_result.score >= effective_coherence_threshold(
+                    score_threshold,
+                )
                 details: dict | None = None
                 if not passed:
                     details = {
                         "score_bp": int(round(judge_result.score * 10000)),
-                        "threshold_bp": int(round(score_threshold * 10000)),
+                        "threshold_bp": threshold_bp,
                     }
                 if judge_result.verdict == JudgeVerdict.ERROR:
                     details = details or {}
