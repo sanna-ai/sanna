@@ -9,7 +9,7 @@ import json
 import os
 import re
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from .receipt import generate_receipt, receipt_to_dict, SannaReceipt, TOOL_VERSION
@@ -199,6 +199,8 @@ def format_verify_summary(result: VerificationResult, receipt: dict, signature_s
     sig = signature_status or {}
     if sig.get("verified"):
         sig_line = "✓ Verified"
+    elif sig.get("present") and sig.get("checked"):
+        sig_line = "✗ FAILED (does not verify against --public-key)"
     elif sig.get("present") and not sig.get("verified"):
         sig_line = "⚠ UNVERIFIED (provide --public-key to verify)"
     else:
@@ -359,6 +361,37 @@ def format_verify_json(result: VerificationResult, receipt: dict) -> str:
     return json.dumps(output, indent=2)
 
 
+def _receipt_signature_status(receipt: dict, public_key_path: str | None) -> tuple[bool, bool]:
+    """Return ``(present, verified)`` for a receipt's Ed25519 signature.
+
+    ``present`` mirrors what the shared verifier reads: a ``receipt_signature``
+    object carrying a non-empty ``signature`` string (the only field the
+    receipt schema permits for the signature value). ``verified`` is True only
+    when a public key was supplied and the shared cryptographic verifier
+    (:func:`sanna.crypto.verify_receipt_signature`) actually succeeded. It is
+    independent of other verification outcomes, so a genuinely signed receipt
+    that fails a privacy or semantic check still reports its true signature
+    status while remaining invalid overall.
+    """
+    sig_block = receipt.get("receipt_signature")
+    present = (
+        isinstance(sig_block, dict)
+        and isinstance(sig_block.get("signature"), str)
+        and bool(sig_block.get("signature"))
+    )
+    if not present or public_key_path is None:
+        return present, False
+
+    from .crypto import verify_receipt_signature
+    try:
+        verified = verify_receipt_signature(receipt, public_key_path) is True
+    except (OSError, ValueError, TypeError):
+        # Unloadable key: never report verified. verify_receipt() surfaces
+        # the key error itself on the paths where it reaches signature checks.
+        verified = False
+    return present, verified
+
+
 def main_verify():
     """Entry point for sanna-verify command."""
     # Dispatch to aarm subcommand when invoked as `sanna-verify aarm ...`
@@ -429,45 +462,33 @@ def main_verify():
     )
 
     # Signature awareness (HIGH-05)
-    has_signature = bool(receipt.get("receipt_signature", {}).get("value"))
-    sig_verified = args.public_key is not None and has_signature and result.valid
+    has_signature, sig_verified = _receipt_signature_status(receipt, args.public_key)
 
     if args.strict:
         if not has_signature:
-            result = VerificationResult(
-                valid=False,
-                exit_code=5,
+            result = replace(
+                result, valid=False, exit_code=5,
                 errors=result.errors + ["--strict: Receipt is unsigned. Provide a signed receipt."],
-                warnings=result.warnings,
-                computed_fingerprint=result.computed_fingerprint,
-                expected_fingerprint=result.expected_fingerprint,
-                computed_status=result.computed_status,
-                expected_status=result.expected_status,
-                checks=result.checks,
             )
         elif not args.public_key:
-            result = VerificationResult(
-                valid=False,
-                exit_code=5,
+            result = replace(
+                result, valid=False, exit_code=5,
                 errors=result.errors + ["--strict: Receipt is signed but no --public-key provided."],
-                warnings=result.warnings,
-                computed_fingerprint=result.computed_fingerprint,
-                expected_fingerprint=result.expected_fingerprint,
-                computed_status=result.computed_status,
-                expected_status=result.expected_status,
-                checks=result.checks,
+            )
+        elif not sig_verified:
+            # Signed and a key was supplied, but the Ed25519 check did not
+            # succeed (wrong key, tampered content, or verification skipped
+            # by an earlier failure). Keep any more specific failure code.
+            result = replace(
+                result, valid=False, exit_code=result.exit_code or 5,
+                errors=result.errors + [
+                    "--strict: Receipt signature did not verify against the provided --public-key."
+                ],
             )
     elif has_signature and not args.public_key:
-        result = VerificationResult(
-            valid=result.valid,
-            exit_code=result.exit_code,
-            errors=result.errors,
+        result = replace(
+            result,
             warnings=result.warnings + ["Receipt is signed but no --public-key provided. Signature UNVERIFIED."],
-            computed_fingerprint=result.computed_fingerprint,
-            expected_fingerprint=result.expected_fingerprint,
-            computed_status=result.computed_status,
-            expected_status=result.expected_status,
-            checks=result.checks,
         )
 
     # Output
@@ -486,6 +507,7 @@ def main_verify():
         print(format_verify_summary(result, receipt, signature_status={
             "present": has_signature,
             "verified": sig_verified,
+            "checked": args.public_key is not None,
             "strict": args.strict,
         }))
 
