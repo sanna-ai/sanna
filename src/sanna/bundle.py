@@ -66,6 +66,75 @@ class BundleVerificationResult:
     """Non-fatal standalone receipt verification notices (legacy protocol
     versions, redacted fields, omitted ``hashes_only`` content). They do not
     affect ``valid``; they are also echoed in the "Receipt schema" detail."""
+    revision_linkage: Optional[dict] = None
+    """Machine-readable step 5 (receipt -> constitution revision) linkage, or
+    None when it could not be evaluated (constitution failed to load, or the
+    receipt has no ``constitution_ref``). Keys:
+
+    - ``classification``: one of ``REVISION_LINKAGE_*``:
+      ``revision_verified`` (the receipt names this exact author-signed
+      revision, the author signature is ``constitution_sig_v2``, and both the
+      author signature and the receipt signature verified in this bundle),
+      ``policy_hash_only`` (historical/narrow reference: no author signature
+      value, or a historical v1 author signature, plus the core policy hash;
+      not evidence of the exact revision), ``unchecked`` (the receipt declares
+      its reference was not verified at runtime, or the exact v2 reference
+      could not be authenticated here because the author or receipt
+      signature did not verify), or ``mismatch`` (the reference contradicts
+      the bundled revision; step 5 fails).
+    - ``exact_revision_reference``: the receipt names this revision's
+      verified ``constitution_sig_v2`` author signature value (and no
+      explicit field contradicts it). Always False for v1.
+    - ``author_signature_verified`` / ``receipt_signature_verified``: Ed25519
+      results from steps 4 and 6.
+    - ``author_key_id``: computed key_id of the key that actually verified
+      the author signature (None if it did not verify).
+    - ``runtime_signature_verification``: what the receipt itself declares in
+      ``constitution_ref.signature_verified`` — ``verified`` (``true``),
+      ``unchecked`` (``false``, ``"no_signature"`` or explicit ``null``) or
+      ``not_declared`` (field absent). A copied author signature value never
+      implies it.
+    """
+    approval_evidence: Optional[dict] = None
+    """Machine-readable step 7 approval evidence, or None when the
+    constitution has no approval record (or failed to load). Keys:
+    ``status``, ``scope`` (``APPROVAL_SCOPE_*`` or None when not evaluated),
+    ``approver_authentication`` (``verified`` | ``unavailable`` — signature
+    present and well-formed but no bundled approver key, so NOT verified |
+    ``failed`` | ``not_evaluated``), ``approver_key_id`` (computed key_id of
+    the bundled key that verified the approval signature, else None),
+    ``shared_key_roles`` (verified signer roles — ``constitution_author``,
+    ``receipt_signer`` — whose actual verifying key is the approver key) and
+    ``approver_key_distinct``: True only when the approval signature, the
+    receipt signature and the author signature all verified and the approver
+    key differs from both signer keys; False when any verified signer role
+    shares the approver key; None when the approval signature did not verify
+    or distinctness cannot be established for both signer roles. This is key
+    identity only: it does not establish independent people or governance.
+    ``approval_trust_anchored``: True only for a current exact-revision
+    'approved' record whose approval signature verified with a bundled key and
+    whose author signature verified, when both of those actual key_ids are in
+    ``trusted_key_ids``; False for any other present record (no anchor
+    supplied, approver key missing/unverified, legacy/unbound scope, not
+    approved). Distinct from the top-level ``trust_anchored``, which only
+    says an anchor was evaluated. With ``strict=True`` and an anchor, a
+    current exact approval whose ``approver_authentication`` is
+    ``unavailable`` fails step 7."""
+
+
+# Step 5 receipt -> constitution revision linkage classifications.
+REVISION_LINKAGE_VERIFIED = "revision_verified"
+REVISION_LINKAGE_POLICY_HASH_ONLY = "policy_hash_only"
+REVISION_LINKAGE_UNCHECKED = "unchecked"
+REVISION_LINKAGE_MISMATCH = "mismatch"
+
+# Verified signer roles that may share the approver's key.
+_ROLE_CONSTITUTION_AUTHOR = "constitution_author"
+_ROLE_RECEIPT_SIGNER = "receipt_signer"
+_ROLE_LABELS = {
+    _ROLE_CONSTITUTION_AUTHOR: "constitution author",
+    _ROLE_RECEIPT_SIGNER: "receipt signer",
+}
 
 
 # Standalone ``verify_receipt`` diagnostics that the bundle reports through its
@@ -106,6 +175,16 @@ def _trusted_receipt_key_path(
     except (ValueError, TypeError, OSError):
         return None
     return receipt_pub_key_path if actual_key_id in trusted_key_ids else None
+
+
+def _actual_key_id(public_key_path) -> Optional[str]:
+    """key_id computed from the key material (never the file name or a
+    claimed key_id), or None when the key cannot be loaded."""
+    from .crypto import compute_key_id, load_public_key
+    try:
+        return compute_key_id(load_public_key(str(public_key_path)))
+    except (ValueError, TypeError, OSError):
+        return None
 
 
 # =============================================================================
@@ -350,9 +429,18 @@ def verify_bundle(
        key_id is in ``trusted_key_ids``; signature diagnostics stay in step 6.
     3. **Receipt fingerprint** - deterministic fingerprint matches.
     4. **Constitution signature** - Ed25519 signature valid.
-    5. **Provenance chain** - receipt->constitution binding intact.
+    5. **Provenance chain** - receipt->constitution binding intact. The
+       linkage is classified on ``revision_linkage`` (``revision_verified``,
+       ``policy_hash_only``, ``unchecked`` or ``mismatch``); an explicit
+       receipt reference field (policy_hash, signature value, key_id, and with
+       a signature value: scheme/signed_by/signed_at) that contradicts the
+       bundled revision fails this step.
     6. **Receipt signature** - Ed25519 signature valid.
     7. **Approval verification** - approval content hash and signature.
+       When the approver key is the actual verifying key of the constitution
+       author or receipt signer, the shared roles are reported and
+       ``approval_evidence.approver_key_distinct`` is False (key identity
+       only; never a claim of independent people or governance).
     8. **Trust anchor** - key_ids validated against out-of-band allowlist
        (only when ``trusted_key_ids`` is supplied).
 
@@ -377,6 +465,11 @@ def verify_bundle(
             must also appear in the set. An approval whose signature no
             bundled key verifies is never trust-anchored (the check detail
             says so); legacy records are inspected only and are not anchored.
+            With ``strict=True`` and an anchor, a current exact-revision
+            approval that no bundled key authenticates (approver public key
+            missing) fails the approval step; unanchored or lenient runs keep
+            the warning-only result. ``approval_evidence`` reports
+            ``approval_trust_anchored``.
 
     Returns:
         BundleVerificationResult with per-step checks and summary.
@@ -392,6 +485,8 @@ def verify_bundle(
     result_warnings: list[str] = []
     receipt_summary: Optional[dict] = None
     trust_anchored: bool = False
+    revision_linkage: Optional[dict] = None
+    approval_evidence: Optional[dict] = None
 
     # ---- Open zip safely ----
     try:
@@ -689,6 +784,9 @@ def verify_bundle(
 
         # True only after a real Ed25519 check of the author signature.
         author_sig_verified = False
+        # Computed key_id of the key that actually verified the author
+        # signature (None unless it verified).
+        author_actual_key_id: Optional[str] = None
         if constitution is not None:
             sig = constitution.provenance.signature
             if sig and sig.value:
@@ -706,6 +804,7 @@ def verify_bundle(
 
                 if const_valid:
                     author_sig_verified = True
+                    author_actual_key_id = _actual_key_id(const_pub_key_path)
                     signed_by = sig.signed_by or "unknown"
                     checks.append(BundleCheck(
                         "Constitution signature", True,
@@ -724,14 +823,34 @@ def verify_bundle(
                 ))
                 errors.append("Constitution is not signed")
 
+        # The receipt signature verdict is computed here (reported by step 6)
+        # because step 5 may only call a revision linkage authenticated when
+        # the receipt signature verified.
+        from .crypto import _verify_receipt_with_key, load_public_key
+        sig_block = receipt.get("receipt_signature")
+        receipt_has_signature = bool(sig_block and sig_block.get("signature"))
+        receipt_sig_valid = False
+        receipt_actual_key_id: Optional[str] = None
+        if receipt_has_signature:
+            try:
+                receipt_sig_valid = _verify_receipt_with_key(
+                    receipt, load_public_key(receipt_pub_key_path), receipt_profile,
+                ) is True
+            except (ValueError, TypeError, OSError):
+                receipt_sig_valid = False
+            if receipt_sig_valid:
+                receipt_actual_key_id = _actual_key_id(receipt_pub_key_path)
+
         # ---- Step 5: Provenance chain ----
         if constitution is not None:
-            chain_errors = _verify_provenance_chain(receipt, constitution)
+            chain_errors, revision_linkage, chain_detail = _assess_revision_linkage(
+                receipt, constitution,
+                author_signature_verified=author_sig_verified,
+                author_key_id=author_actual_key_id,
+                receipt_signature_verified=receipt_sig_valid,
+            )
             if not chain_errors:
-                checks.append(BundleCheck(
-                    "Provenance chain", True,
-                    "Receipt-to-constitution binding intact",
-                ))
+                checks.append(BundleCheck("Provenance chain", True, chain_detail))
             else:
                 detail = "; ".join(chain_errors)
                 checks.append(BundleCheck("Provenance chain", False, detail))
@@ -743,16 +862,7 @@ def verify_bundle(
             ))
 
         # ---- Step 6: Receipt signature ----
-        from .crypto import _verify_receipt_with_key, load_public_key
-        sig_block = receipt.get("receipt_signature")
-        if sig_block and sig_block.get("signature"):
-            try:
-                receipt_sig_valid = _verify_receipt_with_key(
-                    receipt, load_public_key(receipt_pub_key_path), receipt_profile,
-                )
-            except (ValueError, TypeError, OSError):
-                receipt_sig_valid = False
-
+        if receipt_has_signature:
             if receipt_sig_valid:
                 checks.append(BundleCheck(
                     "Receipt signature", True,
@@ -778,13 +888,64 @@ def verify_bundle(
         approval_unverified = False
         if constitution is not None:
             _const_sig = constitution.provenance.signature
-            approval_check, approver_key_id = _evaluate_approval_in_bundle(
+            # Roles whose signature actually verified, keyed by the computed
+            # key_id of the verifying key (not the claimed key_id).
+            verified_signer_key_ids: dict[str, str] = {}
+            if author_actual_key_id:
+                verified_signer_key_ids[_ROLE_CONSTITUTION_AUTHOR] = author_actual_key_id
+            if receipt_actual_key_id:
+                verified_signer_key_ids[_ROLE_RECEIPT_SIGNER] = receipt_actual_key_id
+            approval_check, approver_key_id, approval_evidence = _assess_approval_in_bundle(
                 constitution, public_keys_dir,
-                known_key_ids=(receipt_key_id, _const_sig.key_id if _const_sig else None),
+                known_key_ids=(
+                    receipt_key_id, _const_sig.key_id if _const_sig else None,
+                    *verified_signer_key_ids.values(),
+                ),
                 author_signature_verified=author_sig_verified,
+                verified_signer_key_ids=verified_signer_key_ids,
             )
-            checks.append(approval_check)
             _rec = constitution.approval.current if constitution.approval else None
+            if approval_evidence is not None:
+                # Uses the status/scope/authentication already established
+                # above; nothing is re-verified here.
+                from .constitution import APPROVAL_SCOPE_EXACT_REVISION
+                exact_current = (
+                    approval_evidence["status"] == "approved"
+                    and approval_evidence["scope"] == APPROVAL_SCOPE_EXACT_REVISION
+                )
+                approval_evidence["approval_trust_anchored"] = bool(
+                    trusted_key_ids is not None
+                    and exact_current
+                    and approval_evidence["approver_authentication"] == "verified"
+                    and author_sig_verified
+                    and author_actual_key_id in trusted_key_ids
+                    and approver_key_id in trusted_key_ids
+                )
+                # Strict + anchored: a current exact approval must be
+                # authenticated by a bundled approver key; the warning-only
+                # "unavailable" outcome is kept for unanchored or lenient runs.
+                if (
+                    strict and trusted_key_ids is not None and exact_current
+                    and approval_evidence["approver_authentication"] == "unavailable"
+                ):
+                    approver = _rec.approver_id
+                    role = f" ({_rec.approver_role})" if _rec.approver_role else ""
+                    approval_check = BundleCheck(
+                        "Approval verification", False,
+                        f"Approved by {approver}{role}, content hash binds exact "
+                        f"revision, but approver authentication is unavailable: the "
+                        f"approver public key for {approver} is missing from the "
+                        f"bundle, so the approval signature was not verified. Strict "
+                        f"trust-anchored verification requires the approver key — "
+                        f"rebuild the bundle with the approver public key "
+                        f"(approver_public_key_path) and include its key_id in "
+                        f"trusted_key_ids.",
+                    )
+                    errors.append(
+                        f"Approval verification: approver public key for {approver} "
+                        f"missing from bundle — exact approval cannot be trust-anchored"
+                    )
+            checks.append(approval_check)
             approval_unverified = (
                 _rec is not None and _rec.status == "approved"
                 and approver_key_id is None
@@ -861,6 +1022,8 @@ def verify_bundle(
         errors=errors,
         trust_anchored=trust_anchored,
         warnings=result_warnings,
+        revision_linkage=revision_linkage,
+        approval_evidence=approval_evidence,
     )
 
 
@@ -961,6 +1124,66 @@ def _evaluate_approval_in_bundle(
     The trust anchor step requires that key_id whenever the bundle presents
     an exact-revision approval as signature-verified.
     """
+    check, matched_key_id, _ = _assess_approval_in_bundle(
+        constitution, public_keys_dir, known_key_ids, author_signature_verified,
+    )
+    return check, matched_key_id
+
+
+def _approver_key_note(
+    shared_roles: list[str],
+    distinct: Optional[bool],
+    signer_ids: dict[str, str],
+) -> str:
+    """Detail suffix stating approver key identity relative to the verified
+    signer keys. Key identity only — never a claim of independent people or
+    governance."""
+    if shared_roles:
+        labels = " and ".join(_ROLE_LABELS[r] for r in shared_roles)
+        return (
+            f". WARNING: the approver key is the same key that verified the {labels} "
+            f"signature — approver key is NOT distinct from the {labels}"
+        )
+    if distinct is True:
+        author_kid = signer_ids.get(_ROLE_CONSTITUTION_AUTHOR)
+        receipt_kid = signer_ids.get(_ROLE_RECEIPT_SIGNER)
+        if author_kid != receipt_kid:
+            return (
+                ". Approver, constitution author and receipt signer signatures "
+                "verified with three distinct keys (key identity only; does not "
+                "establish independent people or governance)"
+            )
+        return (
+            ". Approver key differs from the single key that verified both the "
+            "constitution author and receipt signer signatures (key identity "
+            "only; does not establish independent people or governance)"
+        )
+    missing = [
+        _ROLE_LABELS[r] for r in (_ROLE_CONSTITUTION_AUTHOR, _ROLE_RECEIPT_SIGNER)
+        if not signer_ids.get(r)
+    ]
+    return (
+        ". Approver key distinctness NOT established: the "
+        + " and ".join(missing) + " signature did not verify"
+    )
+
+
+def _assess_approval_in_bundle(
+    constitution, public_keys_dir: Path, known_key_ids=(),
+    author_signature_verified: Optional[bool] = None,
+    verified_signer_key_ids: Optional[dict[str, str]] = None,
+) -> tuple[BundleCheck, Optional[str], Optional[dict]]:
+    """``_evaluate_approval_in_bundle`` plus machine-readable approval
+    evidence (see ``BundleVerificationResult.approval_evidence``).
+
+    ``verified_signer_key_ids`` maps a verified signer role
+    (``constitution_author`` / ``receipt_signer``) to the computed key_id of
+    the key that actually verified that role's signature. When the key that
+    verifies the approval signature is one of them, the shared roles are
+    reported and ``approver_key_distinct`` is False; it is True only when
+    both signer roles verified with keys other than the approver key. This is
+    key identity only. Pass/fail semantics are unchanged by key sharing.
+    """
     from .constitution import (
         classify_approval_binding,
         APPROVAL_BINDING_REVISION_V1,
@@ -973,38 +1196,51 @@ def _evaluate_approval_in_bundle(
         return BundleCheck(
             "Approval verification", True,
             "Constitution has no approval block (not required)",
-        ), None
+        ), None, None
 
     record = approval.current
+    evidence: dict = {
+        "status": record.status,
+        "scope": None,
+        "approver_authentication": "not_evaluated",
+        "approver_key_id": None,
+        "shared_key_roles": [],
+        "approver_key_distinct": None,
+        # Set by verify_bundle once the trust anchor is known.
+        "approval_trust_anchored": False,
+    }
 
     if record.status != "approved":
         return BundleCheck(
             "Approval verification", False,
             f"Approval status is '{record.status}', not 'approved'",
-        ), None
+        ), None, evidence
 
     # CRITICAL: Require non-empty approval_signature when status=="approved"
     if not record.approval_signature:
+        evidence["approver_authentication"] = "failed"
         return BundleCheck(
             "Approval verification", False,
             "Approval record claims 'approved' but approval_signature is missing/empty",
-        ), None
+        ), None, evidence
 
     # ... and it must be structurally an Ed25519 signature, key or no key.
     if not _is_well_formed_signature_b64(record.approval_signature):
+        evidence["approver_authentication"] = "failed"
         return BundleCheck(
             "Approval verification", False,
             "Approval record claims 'approved' but approval_signature is not a "
             "structurally valid Ed25519 signature (expected base64 of 64 bytes)",
-        ), None
+        ), None, evidence
 
     # Verify content_hash binds this exact author-signed revision
     binding = classify_approval_binding(constitution, record)
+    evidence["scope"] = binding.scope
     if binding.scope == APPROVAL_SCOPE_UNBOUND:
         return BundleCheck(
             "Approval verification", False,
             "Content hash mismatch: " + binding.describe(),
-        ), None
+        ), None, evidence
 
     # Try to verify approval signature with available public keys. Keys that
     # are neither the receipt nor the constitution author key were supplied
@@ -1029,12 +1265,36 @@ def _evaluate_approval_in_bundle(
                 break
 
     if not sig_verified and supplied_approver_keys:
+        evidence["approver_authentication"] = "failed"
         return BundleCheck(
             "Approval verification", False,
             f"Approval signature does not verify with the supplied approver "
             f"public key(s) ({supplied_approver_keys} in bundle) — invalid approval "
             f"signature or wrong approver key",
-        ), None
+        ), None, evidence
+
+    # Verified signer roles whose actual verifying key is the approver key.
+    shared_roles: list[str] = []
+    key_note = ""
+    if sig_verified:
+        evidence["approver_authentication"] = "verified"
+        evidence["approver_key_id"] = matched_key_id
+        signer_ids = verified_signer_key_ids or {}
+        shared_roles = [
+            r for r in (_ROLE_CONSTITUTION_AUTHOR, _ROLE_RECEIPT_SIGNER)
+            if signer_ids.get(r) and signer_ids[r] == matched_key_id
+        ]
+        evidence["shared_key_roles"] = shared_roles
+        if shared_roles:
+            distinct: Optional[bool] = False
+        elif signer_ids.get(_ROLE_CONSTITUTION_AUTHOR) and signer_ids.get(_ROLE_RECEIPT_SIGNER):
+            distinct = True
+        else:
+            distinct = None
+        evidence["approver_key_distinct"] = distinct
+        key_note = _approver_key_note(shared_roles, distinct, signer_ids)
+    else:
+        evidence["approver_authentication"] = "unavailable"
 
     if binding.is_legacy:
         sig_note = (
@@ -1045,12 +1305,14 @@ def _evaluate_approval_in_bundle(
         return BundleCheck(
             "Approval verification", True,
             f"WARNING: {binding.describe()}. Record by {record.approver_id} is "
-            f"not an approval of this exact revision ({sig_note}).",
-        ), None
+            f"not an approval of this exact revision ({sig_note})"
+            f"{key_note}.",
+        ), None, evidence
 
     if sig_verified:
         approver = record.approver_id
         role = record.approver_role
+        shared_note = key_note
         if author_signature_verified is not True:
             # The approver signed this digest, but the revision it binds is
             # not author-authenticated: the chain is not authenticated.
@@ -1058,50 +1320,247 @@ def _evaluate_approval_in_bundle(
                 "Approval verification", False,
                 f"Approver signature by {approver} ({role}) verified, but the "
                 f"constitution author signature did not verify — author-to-approver "
-                f"chain NOT authenticated; approval not verified",
-            ), matched_key_id
+                f"chain NOT authenticated; approval not verified{shared_note}",
+            ), matched_key_id, evidence
         return BundleCheck(
             "Approval verification", True,
             f"Approved by {approver} ({role}), content hash binds exact revision "
             f"({APPROVAL_BINDING_REVISION_V1}), signature verified; "
             f"author-to-approver chain authenticated "
-            f"(approver key_id {matched_key_id[:16]}...)",
-        ), matched_key_id
+            f"(approver key_id {matched_key_id[:16]}...){shared_note}",
+        ), matched_key_id, evidence
 
     return BundleCheck(
         "Approval verification", True,
         f"Approved by {record.approver_id}, content hash binds exact revision. "
         f"WARNING: Approval signature present but no approver public key in bundle "
-        f"— signature not verified. Include approver key for full verification.",
-    ), None
+        f"— signature not verified (approver authentication unavailable). "
+        f"Include approver key for full verification.",
+    ), None, evidence
 
 
 def _verify_provenance_chain(receipt: dict, constitution) -> list[str]:
     """Verify receipt-to-constitution provenance binding.
 
-    Checks:
-    1. policy_hash matches between receipt.constitution_ref and constitution.
-    2. Signature value matches between receipt.constitution_ref and constitution.
+    Returns only the contradiction errors of ``_assess_revision_linkage``
+    (which do not depend on signature verification results).
     """
-    errors = []
+    return _assess_revision_linkage(receipt, constitution)[0]
+
+
+def _assess_revision_linkage(
+    receipt: dict,
+    constitution,
+    *,
+    author_signature_verified: bool = False,
+    author_key_id: Optional[str] = None,
+    receipt_signature_verified: bool = False,
+) -> tuple[list[str], Optional[dict], str]:
+    """Classify the receipt -> constitution revision linkage (bundle step 5).
+
+    Returns ``(errors, linkage, detail)``. ``errors`` lists contradictions
+    between the receipt's explicit reference and the bundled revision (step
+    5 fails iff non-empty); ``linkage`` is the machine-readable result (see
+    ``BundleVerificationResult.revision_linkage``), None when the receipt has
+    no ``constitution_ref``; ``detail`` is the passing-check description.
+
+    Contradictions (each evaluated only where the receipt states the field):
+
+    - ``policy_hash`` differs from the constitution's.
+    - ``signature`` differs from the author signature value, or the bundled
+      constitution carries no author signature value.
+    - ``key_id`` differs from the constitution signature key_id.
+    - with a ``signature`` value: ``scheme`` / ``signed_by`` / ``signed_at``
+      differ from the constitution signature block. (Historical references
+      carry ``scheme`` without a signature value; they are not compared.)
+
+    ``revision_verified`` requires an exact signature-value reference to a
+    ``constitution_sig_v2`` author signature AND a verified author signature
+    AND a verified receipt signature. A reference to a (historical) v1 author
+    signature is ``policy_hash_only``: v1 omits governed revision content even
+    when it verifies. The receipt's own ``signature_verified`` declaration is
+    reported separately (``true`` → verified; ``false`` / ``"no_signature"`` /
+    explicit ``null`` → unchecked; absent → not declared); a copied signature
+    value never implies runtime verification.
+    """
     const_ref = receipt.get("constitution_ref")
     if not const_ref:
-        errors.append("Receipt has no constitution_ref")
-        return errors
+        return ["Receipt has no constitution_ref"], None, ""
+    if not isinstance(const_ref, dict):
+        return ["Receipt constitution_ref is not an object"], None, ""
 
-    # Check policy_hash
+    errors: list[str] = []
+    const_policy_hash = constitution.policy_hash or ""
+
+    # policy_hash (always present in a schema-valid reference)
     receipt_hash = const_ref.get("policy_hash", "")
     if receipt_hash != constitution.policy_hash:
+        shown = receipt_hash if isinstance(receipt_hash, str) else repr(receipt_hash)
         errors.append(
-            f"policy_hash mismatch: receipt has {receipt_hash[:16]}..., "
-            f"constitution has {constitution.policy_hash[:16]}..."
+            f"policy_hash mismatch: receipt has {shown[:16]}..., "
+            f"constitution has {const_policy_hash[:16]}..."
         )
 
-    # Check signature value
-    receipt_sig = const_ref.get("signature")
     const_sig = constitution.provenance.signature
-    if receipt_sig and const_sig and const_sig.value:
-        if receipt_sig != const_sig.value:
-            errors.append("Receipt references a different signed version of this constitution")
+    const_sig_value = const_sig.value if const_sig else None
 
-    return errors
+    # Exact revision reference: the author signature value.
+    ref_sig = const_ref.get("signature")
+    exact_claim = bool(ref_sig)
+    if exact_claim:
+        if not const_sig_value:
+            errors.append(
+                "Receipt references an author-signed revision, but the bundled "
+                "constitution carries no author signature"
+            )
+        elif ref_sig != const_sig_value:
+            errors.append(
+                "Receipt references a different signed version of this constitution"
+            )
+        else:
+            for name in ("scheme", "signed_by", "signed_at"):
+                ref_val = const_ref.get(name)
+                const_val = getattr(const_sig, name, None)
+                if (
+                    isinstance(ref_val, str) and ref_val
+                    and isinstance(const_val, str) and const_val
+                    and ref_val != const_val
+                ):
+                    errors.append(
+                        f"constitution_ref.{name} mismatch: receipt has {ref_val}, "
+                        f"constitution signature has {const_val}"
+                    )
+
+    # key_id is an explicit identity claim wherever it is present. (A
+    # verified author signature already implies the constitution key_id is
+    # the computed key_id of the verifying key.)
+    ref_key_id = const_ref.get("key_id")
+    const_key_id = const_sig.key_id if const_sig else None
+    if (
+        isinstance(ref_key_id, str) and ref_key_id
+        and const_key_id and ref_key_id != const_key_id
+    ):
+        errors.append(
+            f"Key ID mismatch: receipt has key_id={ref_key_id}, "
+            f"constitution has key_id={const_key_id}"
+        )
+
+    # What the receipt itself declares about runtime verification. Only an
+    # explicit ``true`` is a runtime verification claim; an explicit
+    # ``false``, ``"no_signature"`` or ``null`` (emitted when no author key was
+    # available) declares the reference unchecked. Absence is "not declared".
+    if "signature_verified" in const_ref:
+        declared = const_ref["signature_verified"]
+        runtime = "verified" if declared is True else "unchecked"
+    else:
+        declared = None
+        runtime = "not_declared"
+
+    # Only a constitution_sig_v2 author signature covers the full governed
+    # revision; v1 omits governed sections even when it verifies, so a v1
+    # reference is historical evidence (author signature + narrow policy hash).
+    from .crypto import _parse_signing_version
+    scheme = (const_sig.scheme if const_sig else None) or ""
+    try:
+        is_v2 = _parse_signing_version(scheme) == 2
+    except (ValueError, TypeError):
+        is_v2 = False
+    names_signature = exact_claim and not errors
+    historical_signature = names_signature and not is_v2
+    exact_reference = (
+        names_signature and is_v2 and author_signature_verified is True
+    )
+
+    authenticated = (
+        author_signature_verified is True and receipt_signature_verified is True
+    )
+    if errors:
+        classification = REVISION_LINKAGE_MISMATCH
+    elif runtime == "unchecked":
+        classification = REVISION_LINKAGE_UNCHECKED
+    elif names_signature and is_v2:
+        classification = (
+            REVISION_LINKAGE_VERIFIED if authenticated else REVISION_LINKAGE_UNCHECKED
+        )
+    else:
+        classification = REVISION_LINKAGE_POLICY_HASH_ONLY
+
+    linkage = {
+        "classification": classification,
+        "exact_revision_reference": exact_reference,
+        "author_signature_verified": author_signature_verified is True,
+        "receipt_signature_verified": receipt_signature_verified is True,
+        "author_key_id": author_key_id if author_signature_verified is True else None,
+        "runtime_signature_verification": runtime,
+    }
+
+    if runtime == "verified":
+        runtime_note = "receipt declares the author signature was verified at runtime"
+    elif runtime == "unchecked":
+        runtime_note = (
+            "WARNING: receipt declares its constitution reference was NOT verified "
+            f"at runtime (signature_verified={json.dumps(declared, default=str)})"
+        )
+    else:
+        runtime_note = (
+            "receipt does not declare runtime verification of the author signature "
+            "(a copied signature value does not establish it)"
+        )
+
+    unauthenticated = []
+    if author_signature_verified is not True:
+        unauthenticated.append("constitution author signature")
+    if receipt_signature_verified is not True:
+        unauthenticated.append("receipt signature")
+
+    historical_note = ""
+    if historical_signature:
+        author_state = (
+            "verified" if author_signature_verified is True else "NOT verified"
+        )
+        historical_note = (
+            f"receipt names this revision's historical {scheme or 'unversioned'} "
+            f"author signature ({author_state}); that scheme does not cover the "
+            "full governed revision, so the reference is NOT evidence of this "
+            "exact author-signed revision"
+        )
+
+    if classification == REVISION_LINKAGE_VERIFIED:
+        detail = (
+            "Receipt-to-constitution binding intact: receipt references this exact "
+            "author-signed revision (constitution_sig_v2); author and receipt "
+            f"signatures verified [{classification}]; {runtime_note}"
+        )
+    elif historical_signature:
+        detail = (
+            "Receipt-to-constitution binding intact (historical author signature "
+            f"plus narrow policy hash) [{classification}]; {historical_note}; "
+            f"{runtime_note}"
+        )
+    elif classification == REVISION_LINKAGE_POLICY_HASH_ONLY:
+        detail = (
+            "Receipt-to-constitution binding intact (policy_hash only): the receipt "
+            "reference carries no author signature value, so it matches the core "
+            "policy hash only and is NOT evidence of this exact author-signed "
+            f"revision [{classification}]; {runtime_note}"
+        )
+    elif names_signature:
+        # unchecked with an exact (v2) signature-value reference
+        reasons = [runtime_note] if runtime == "unchecked" else []
+        if unauthenticated:
+            reasons.append(
+                "WARNING: " + " and ".join(unauthenticated) + " did not verify — "
+                "exact revision linkage NOT authenticated"
+            )
+        if runtime != "unchecked":
+            reasons.append(runtime_note)
+        detail = (
+            "Receipt-to-constitution binding intact (receipt names this author "
+            f"signature value) [{classification}]; " + "; ".join(reasons)
+        )
+    else:
+        detail = (
+            "Receipt-to-constitution binding intact (policy_hash only) "
+            f"[{classification}]; {runtime_note}"
+        )
+    return errors, linkage, detail

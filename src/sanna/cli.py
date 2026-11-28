@@ -1234,6 +1234,8 @@ def main_verify_bundle():
                 "receipt_summary": result.receipt_summary,
                 "errors": result.errors,
                 "warnings": result.warnings,
+                "revision_linkage": result.revision_linkage,
+                "approval_evidence": result.approval_evidence,
             }
             print(json.dumps(output, indent=2))
         else:

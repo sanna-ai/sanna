@@ -359,11 +359,19 @@ class TestApproverTrustAnchor:
         assert "not trust-anchored" not in anchor.detail.lower()
 
     def test_unverified_approval_is_not_called_trusted(self, tmp_path, keys):
+        """Strict + anchored: a current exact approval with no bundled
+        approver key fails the approval step (it can never be anchored)."""
         path = _write_policy(tmp_path, keys)
         out = _bundle(tmp_path, keys, path, approver_key=False)
         result = verify_bundle(out, trusted_key_ids=self._anchor(keys, "receipt", "author"))
-        assert result.valid is True, result.errors
-        assert "not verified" in _check(result, "Approval verification").detail.lower()
+        assert result.valid is False
+        assert result.trust_anchored is True
+        approval = _check(result, "Approval verification")
+        assert approval.passed is False
+        assert "not verified" in approval.detail.lower()
+        assert "approver public key for approver@example.com is missing" in approval.detail
+        assert result.approval_evidence["approver_authentication"] == "unavailable"
+        assert result.approval_evidence["approval_trust_anchored"] is False
         anchor = _check(result, "Trust anchor")
         assert anchor.passed is True
         assert "approval is not trust-anchored" in anchor.detail.lower()
