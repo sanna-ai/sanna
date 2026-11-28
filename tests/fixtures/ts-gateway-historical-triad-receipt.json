@@ -1,0 +1,128 @@
+{
+  "spec_version": "1.5",
+  "tool_version": "1.5.2",
+  "checks_version": "10",
+  "receipt_id": "35efef6b-a529-4aa7-a7e6-220d93436fec",
+  "correlation_id": "gw-fedbe33a9055",
+  "timestamp": "2026-11-28T18:24:55.443Z",
+  "inputs": {
+    "tool": "echo",
+    "args": {
+      "text": "Synthetic schedule entry",
+      "unicode": {
+        "data": [
+          {
+            "𐐀": [
+              "café",
+              {
+                "é": "piñata"
+              }
+            ],
+            "": "summer",
+            "x": 3
+          },
+          {
+            "": "room",
+            "𐀀": {
+              "b": false,
+              "v": 12
+            }
+          }
+        ]
+      }
+    }
+  },
+  "outputs": {
+    "content": [
+      {
+        "type": "text",
+        "text": "Synthetic schedule entry"
+      }
+    ]
+  },
+  "context_hash": "36c2e476fe04f17adccd9091a1b9139806a369d28dc486154d12aff6d116290f",
+  "output_hash": "bd004add1762bede90966e0b785cd7b10792c6aea1f6284100fa5a91ca65a356",
+  "checks": [
+    {
+      "check_id": "C1",
+      "name": "Context Grounding",
+      "passed": true,
+      "severity": "info",
+      "evidence": null,
+      "details": "No context provided — grounding check skipped"
+    },
+    {
+      "check_id": "C2",
+      "name": "Constitutional Alignment",
+      "passed": true,
+      "severity": "info",
+      "evidence": null,
+      "details": "No constitution provided — alignment check skipped"
+    },
+    {
+      "check_id": "C3",
+      "name": "Instruction Adherence",
+      "passed": true,
+      "severity": "info",
+      "evidence": null,
+      "details": "No query provided — adherence check skipped"
+    },
+    {
+      "check_id": "C4",
+      "name": "Output Consistency",
+      "passed": true,
+      "severity": "info",
+      "evidence": null,
+      "details": "No output to check for consistency"
+    },
+    {
+      "check_id": "C5",
+      "name": "Constraint Satisfaction",
+      "passed": true,
+      "severity": "info",
+      "evidence": null,
+      "details": "No output to check constraints against"
+    }
+  ],
+  "checks_passed": 5,
+  "checks_failed": 0,
+  "status": "PASS",
+  "workflow_id": "gw-933ed724-a572-472f-8e4d-0390daf97871",
+  "constitution_ref": {
+    "document_id": "Independent receipt QA/1.0",
+    "policy_hash": "969a490da83eee0e760b991664a31b66595380fefb51334e969034a4b1e09b95",
+    "signature": "W+H9i//hDgo/gETHqTuq1TR5pjPltmeqOBeQBpwzI0SXOvvl25FYsMILWSedNG6TcSO0wc+xKFfNyKt4yMTDDg==",
+    "key_id": "741bdd1f6be30607b5671eaf9cef58be7768c1d7d641b831f379b8a734e697fd",
+    "signed_by": "local receipt QA",
+    "signed_at": "2026-11-28T18:24:55.133Z",
+    "scheme": "constitution_sig_v2",
+    "signature_verified": true
+  },
+  "extensions": {
+    "com.sanna.gateway": {
+      "receipt_triad": {
+        "input_hash": "6a01ebf16cc8cfa0597081d6a46e06d3fe10b0d0509bc284532d3d64b0bcdf73",
+        "reasoning_hash": "40f0d0b54b034d61de09f76b40da6fc9fa3ad9e4b5e03e8c1b64a97b8fd99ee9",
+        "action_hash": "6a01ebf16cc8cfa0597081d6a46e06d3fe10b0d0509bc284532d3d64b0bcdf73",
+        "context_limitation": "gateway_boundary"
+      }
+    }
+  },
+  "enforcement_surface": "gateway",
+  "invariants_scope": "full",
+  "tool_name": "sanna-ts",
+  "agent_identity": {
+    "agent_session_id": "397ca43b-64ff-444d-9ec8-e250d10bf300"
+  },
+  "content_mode": "full",
+  "content_mode_source": "local_config",
+  "receipt_fingerprint": "d7915f62756198c6",
+  "full_fingerprint": "d7915f62756198c603f2e31ff021a0bfe92cecf25f193979441a06651d5d7f14",
+  "receipt_signature": {
+    "signature": "ZTxZM/arv/vUhZrKAyIXjpo9NYxc9eDGC42eNgzfqUOJ32e0wzablh+ueko8bsjcqyl/tZt/Eua0ojJqc5czDA==",
+    "key_id": "741bdd1f6be30607b5671eaf9cef58be7768c1d7d641b831f379b8a734e697fd",
+    "signed_by": "Independent receipt QA",
+    "signed_at": "2026-11-28T18:24:55.443Z",
+    "scheme": "receipt_sig_v1"
+  }
+}

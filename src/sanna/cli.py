@@ -305,9 +305,17 @@ def format_verify_summary(result: VerificationResult, receipt: dict, signature_s
         lines.append(f"  Action    (Hash C): {ah[:24]}... {ah_icon}")
 
         if tv.input_hash_match is True:
-            lines.append(f"  Input hash: ✓ matches content")
+            shape = (
+                " (historical TypeScript {tool_name, arguments} shape)"
+                if tv.input_hash_shape == "historical_ts" else ""
+            )
+            lines.append(f"  Input hash: ✓ matches content{shape}")
         elif tv.input_hash_match is False:
             lines.append(f"  Input hash: ✗ MISMATCH (stored vs recomputed)")
+        elif tv.input_recompute_skipped:
+            lines.append(
+                f"  Input hash: not recomputed ({tv.input_recompute_skipped})"
+            )
 
         if tv.gateway_boundary_consistent:
             lines.append(f"  Binding:  Input → Reasoning → Action [VERIFIED]")

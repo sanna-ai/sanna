@@ -11,7 +11,7 @@ Exit codes:
   5 = other error
 """
 
-import json
+import hashlib
 import re
 from dataclasses import dataclass, field as _field
 from pathlib import Path
@@ -24,6 +24,7 @@ from .hashing import (
     hash_text,
     hash_obj,
     hash_receipt_obj,
+    receipt_canonical_json_bytes,
     receipt_key_orders_diverge,
     EMPTY_HASH,
     RECEIPT_PROFILE_CANONICAL,
@@ -68,23 +69,92 @@ class TriadVerification:
     gateway_boundary_consistent: bool = False
     input_recomputed: Optional[str] = None
     input_hash_match: Optional[bool] = None
+    #: Which commitment matched: TRIAD_SHAPE_PROTOCOL or TRIAD_SHAPE_HISTORICAL_TS.
+    input_hash_shape: Optional[str] = None
+    #: Why input_hash / action_hash were not recomputed (None when recomputed).
+    input_recompute_skipped: Optional[str] = None
     context_limitation: str = ""
     errors: list = _field(default_factory=list)
     warnings: list = _field(default_factory=list)
 
 
-def verify_receipt_triad(receipt: dict) -> TriadVerification:
+#: Spec Section 7.2 gateway commitment: {"tool": name, "args": args}.
+TRIAD_SHAPE_PROTOCOL = "protocol"
+#: Commitment written by earlier TypeScript gateways: {"tool_name", "arguments"}.
+TRIAD_SHAPE_HISTORICAL_TS = "historical_ts"
+
+TRIAD_NOT_RECOMPUTED = "GATEWAY_TRIAD_NOT_RECOMPUTED"
+TRIAD_HISTORICAL_TS = "GATEWAY_TRIAD_HISTORICAL_TS_SHAPE"
+
+
+def _gateway_tool_call(receipt: dict, gw_v2: dict) -> tuple:
+    """Tool name and arguments recorded in a gateway receipt.
+
+    Returns ``(tool, args, ts_inputs, skip_reason)``. ``ts_inputs`` is True
+    for the TypeScript gateway layout (``inputs.tool`` / ``inputs.args``);
+    otherwise the Python layout is used (``action.tool`` in the gateway
+    extension, JSON arguments in ``inputs.context``). ``skip_reason`` is a
+    fixed description (never receipt content) when nothing can be recomputed.
+    """
+    inputs = receipt.get("inputs")
+    if not isinstance(inputs, dict):
+        inputs = {}
+
+    if "tool" in inputs or "args" in inputs:
+        tool, args = inputs.get("tool"), inputs.get("args")
+        if isinstance(args, dict) and args.get("__redacted__") is True:
+            return None, None, True, "inputs.args is redacted"
+        if not isinstance(tool, str) or not isinstance(args, dict):
+            return None, None, True, "inputs.tool / inputs.args are not a tool name and argument object"
+        return tool, args, True, None
+
+    action = gw_v2.get("action")
+    tool = action.get("tool") if isinstance(action, dict) else None
+    if not isinstance(tool, str) or not tool or "context" not in inputs:
+        return None, None, False, "the tool call is not recorded in the receipt (e.g. hashes_only)"
+    context = inputs["context"]
+    if not isinstance(context, str):
+        return None, None, False, "inputs.context is redacted"
+    if "[TRUNCATED" in context or "[REDACTED" in context:
+        return None, None, False, "stored arguments are truncated or redacted"
+    if context == "":
+        return tool, {}, False, None  # the Python gateway stores "" for no arguments
+    try:
+        args = safe_json_loads(context)
+    except ValueError:
+        return None, None, False, "inputs.context is not valid JSON"
+    if not isinstance(args, dict):
+        return None, None, False, "inputs.context is not a JSON object"
+    return tool, args, False, None
+
+
+def _triad_digest(obj: dict, profile: str) -> str:
+    from .gateway.receipt_v2 import _coerce_floats_for_hashing
+    return hashlib.sha256(
+        receipt_canonical_json_bytes(_coerce_floats_for_hashing(obj), profile),
+    ).hexdigest()
+
+
+def verify_receipt_triad(receipt: dict, profile: Optional[str] = None) -> TriadVerification:
     """Re-compute and verify Receipt Triad hashes from receipt content.
 
     Checks performed:
 
-    1. **Format** — all three hashes have ``sha256:`` prefix + 64 hex chars.
+    1. **Format** — all three hashes are bare 64-char lowercase hex.
     2. **Gateway boundary** — ``input_hash == action_hash`` when
        ``context_limitation`` is ``"gateway_boundary"`` (the gateway can
        only observe what it forwarded, not downstream execution).
-    3. **Input hash re-computation** — if the original tool name and
-       arguments are recoverable from the receipt extensions and
-       ``inputs.context``, re-compute the input hash and compare.
+    3. **Input/action re-computation** (spec Section 7.2) — when the tool
+       name and arguments are in the receipt (TypeScript ``inputs.tool`` /
+       ``inputs.args``, or Python ``action.tool`` + ``inputs.context``), the
+       stored ``input_hash`` must equal SHA-256 of ``{"tool", "args"}``
+       (``_justification`` removed). For the TypeScript layout only, the
+       historical TypeScript commitment over ``{"tool_name", "arguments"}``
+       is also accepted and reported with a warning. Both are encoded under
+       ``profile`` -- the one canonicalization profile governing the
+       receipt (selected as in :func:`verify_receipt` when omitted).
+       Receipts without that material (hashes_only, redacted, truncated)
+       are reported as not recomputed, never as matching.
 
     The reasoning hash cannot be re-computed because the justification
     is hashed and stripped before storage.  Only format validation is
@@ -92,6 +162,7 @@ def verify_receipt_triad(receipt: dict) -> TriadVerification:
 
     Args:
         receipt: A Sanna receipt dict.
+        profile: Receipt canonicalization profile.
 
     Returns:
         A ``TriadVerification`` with match results and any errors.
@@ -139,57 +210,55 @@ def verify_receipt_triad(receipt: dict) -> TriadVerification:
                 "(at gateway boundary these must be equal)"
             )
 
-    # 3. Input hash re-computation (best-effort)
-    action_record = gw_v2.get("action") or {}
-    tool_name = action_record.get("tool")
-    context_raw = (receipt.get("inputs") or {}).get("context", "")
-
-    if tool_name and context_raw:
-        # Check for truncation markers
-        truncated = (
-            "[TRUNCATED" in context_raw
-            or "[REDACTED" in context_raw
+    # 3. Input / action hash re-computation (spec Section 7.2)
+    tool, args, ts_inputs, skip_reason = _gateway_tool_call(receipt, gw_v2)
+    if skip_reason is not None:
+        result.input_recompute_skipped = skip_reason
+        result.warnings.append(
+            f"{TRIAD_NOT_RECOMPUTED}: input_hash/action_hash were not "
+            f"independently recomputed: {skip_reason}"
         )
-        if truncated:
-            result.warnings.append(
-                "Cannot re-compute input_hash: stored arguments "
-                "are truncated or redacted"
-            )
-        else:
-            try:
-                args = safe_json_loads(context_raw)
-                if isinstance(args, dict):
-                    args_clean = {
-                        k: v for k, v in args.items()
-                        if k != "_justification"
-                    }
-                    from .gateway.receipt_v2 import (
-                        _canonical_json_for_triad,
-                        _sha256_prefixed,
-                    )
-                    input_obj = {"tool": tool_name, "args": args_clean}
-                    canonical = _canonical_json_for_triad(input_obj)
-                    result.input_recomputed = _sha256_prefixed(
-                        canonical.encode("utf-8"),
-                    )
-                    result.input_hash_match = (
-                        result.input_recomputed == input_hash
-                    )
-                    if not result.input_hash_match:
-                        result.errors.append(
-                            f"input_hash mismatch: stored {input_hash}, "
-                            f"recomputed {result.input_recomputed}"
-                        )
-            except (json.JSONDecodeError, TypeError):
-                result.warnings.append(
-                    "Cannot re-compute input_hash: inputs.context "
-                    "is not valid JSON"
-                )
-            except ImportError:
-                result.warnings.append(
-                    "Cannot re-compute input_hash: gateway module "
-                    "not available"
-                )
+        return result
+
+    if profile is None:
+        profile = (
+            select_receipt_profile(receipt)
+            if receipt_key_orders_diverge(receipt)
+            else RECEIPT_PROFILE_CANONICAL
+        )
+    args_clean = {k: v for k, v in args.items() if k != "_justification"}
+    try:
+        result.input_recomputed = _triad_digest(
+            {"tool": tool, "args": args_clean}, profile,
+        )
+        historical = (
+            _triad_digest({"tool_name": tool, "arguments": args}, profile)
+            if ts_inputs else None
+        )
+    except (TypeError, ValueError):
+        result.input_recompute_skipped = "arguments cannot be canonicalized"
+        result.warnings.append(
+            f"{TRIAD_NOT_RECOMPUTED}: input_hash/action_hash were not "
+            f"independently recomputed: arguments cannot be canonicalized"
+        )
+        return result
+
+    if input_hash == result.input_recomputed:
+        result.input_hash_shape = TRIAD_SHAPE_PROTOCOL
+    elif historical is not None and input_hash == historical:
+        result.input_hash_shape = TRIAD_SHAPE_HISTORICAL_TS
+        result.warnings.append(
+            f"{TRIAD_HISTORICAL_TS}: input_hash/action_hash match the "
+            "historical TypeScript gateway commitment over "
+            "{tool_name, arguments}, recomputed from inputs.tool/inputs.args; "
+            "spec Section 7.2 receipts commit to {tool, args}"
+        )
+    result.input_hash_match = result.input_hash_shape is not None
+    if not result.input_hash_match:
+        result.errors.append(
+            f"input_hash mismatch: stored {input_hash}, "
+            f"recomputed {result.input_recomputed}"
+        )
 
     return result
 
@@ -1639,7 +1708,7 @@ def verify_receipt(
         )
 
     # 9. Receipt Triad verification (Block I — v2 gateway receipts)
-    triad_result = verify_receipt_triad(receipt)
+    triad_result = verify_receipt_triad(receipt, receipt_profile)
     if triad_result.present:
         errors.extend(triad_result.errors)
         warnings.extend(triad_result.warnings)
