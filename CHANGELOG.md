@@ -2,21 +2,18 @@
 
 **Note:** v0.13.x is the first public release series. Earlier version entries document internal pre-release development.
 
-## [1.6.0] - Unreleased (release candidate; not published)
+## [1.6.0] - Unreleased
 
-Candidate entry for coordinator consolidation at integration. Version is a
-minor bump because the release carries fingerprint-affecting changes, which
-the versioning rule forbids in a patch release. Protocol (`SPEC_VERSION`) and
-`CHECKS_VERSION` constants are unchanged in this checkout.
+### Verification
 
-#### Changed
-- Package version 1.5.0 -> 1.6.0 (`pyproject.toml`, `src/sanna/version.py`); emitted `tool_version` follows.
-- `sanna-verify --version` and `sanna-verify aarm --version` now report the SDK version instead of the stale independent verifier version `0.3.0`.
+- Strict receipt-set verification authenticates every member with the requested trust options and rejects duplicate receipt IDs. AARM R5 distinguishes authenticated, unsigned and unevaluated evidence.
+- Bundle verification identifies exact policy revisions, historical hash-only references and unchecked runtime claims. Strict anchored verification of a current exact approval requires an authenticated approver. Results identify shared signing keys.
+- Receipt verification supports historical TypeScript Unicode ordering, full gateway tool-input commitments under both recorded formats, and declared hashes-only interceptor evidence. Partial evidence reports which content could be checked.
 
-#### Docs
-- `docs/deployment-tiers.md`: verifier-first staging guidance for the Python `sanna-verify` reader before any writer rollout.
+### Writing and rollout
 
----
+- New receipt writers and signers reject integers outside the contiguous range from −(2^53 − 1) to 2^53 − 1. Historical verification retains its previous numeric behavior.
+- The SDK and installed verifier report 1.6.0. Protocol 1.5 and the checks version dispatch remain in force. Stage isolated readers before enabling these writers. See [deployment tiers](docs/deployment-tiers.md).
 
 ## [1.5.0] - 2026-06-09
 
