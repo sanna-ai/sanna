@@ -884,9 +884,22 @@ def main_verify_constitution():
             return 1
 
         from .crypto import verify_constitution_full
+        from .constitution import sections_unsigned_by_v1
         valid = verify_constitution_full(constitution, args.public_key)
         if not valid:
-            print("Signature: FAILED — signature does not match public key.", file=sys.stderr)
+            unsigned = (
+                sections_unsigned_by_v1(constitution)
+                if sig.scheme == "constitution_sig_v1" else []
+            )
+            if unsigned:
+                print(
+                    "Signature: FAILED — constitution_sig_v1 does not cover "
+                    f"{', '.join(unsigned)}; these rules are unsigned. Re-sign "
+                    "with sanna-sign-constitution (constitution_sig_v2).",
+                    file=sys.stderr,
+                )
+            else:
+                print("Signature: FAILED — signature does not match public key.", file=sys.stderr)
             return 1
         print(f"Signature: VALID (key_id={sig.key_id}, scheme={sig.scheme})")
     else:

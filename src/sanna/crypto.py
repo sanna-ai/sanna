@@ -16,6 +16,7 @@ import base64
 import binascii
 import hashlib
 import json
+import logging
 import re
 
 from .utils.safe_json import safe_json_loads
@@ -33,6 +34,7 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from .hashing import canonical_json_bytes
 
+logger = logging.getLogger(__name__)
 
 # =============================================================================
 # SANITIZATION
@@ -276,8 +278,18 @@ def sign_constitution_full(
     (via constitution_to_signable_dict), which includes provenance and
     signer metadata.  Only provenance.signature.value is excluded
     (set to "").
+
+    Raises:
+        SannaV1SigningError: signing_version=1 and the constitution authors
+            sections the frozen v1 form does not sign (CLI/API permissions,
+            composition). Raised before the private key is loaded.
     """
-    from .constitution import ConstitutionSignature, constitution_to_signable_dict
+    from .constitution import (
+        ConstitutionSignature, constitution_to_signable_dict, ensure_v1_signable,
+    )
+
+    if signing_version == 1:
+        ensure_v1_signable(constitution)
 
     private_key = load_private_key(private_key_path)
     public_key = private_key.public_key()
@@ -326,8 +338,13 @@ def verify_constitution_full(
     canonicalizes it, and verifies against the stored signature.
     Also checks that the key_id matches the public key.
     Reads provenance.signature.scheme to dispatch to the correct canonicalization.
+
+    A ``constitution_sig_v1`` signature never covers CLI/API permissions or
+    composition, so a v1-signed constitution that carries any of them fails
+    verification (those rules are unsigned). Genuine historical v1 policies,
+    which never carry them, verify unchanged.
     """
-    from .constitution import constitution_to_signable_dict
+    from .constitution import constitution_to_signable_dict, sections_unsigned_by_v1
 
     sig = constitution.provenance.signature
     if sig is None or not sig.value:
@@ -341,6 +358,15 @@ def verify_constitution_full(
         return False
 
     signing_version = _parse_signing_version(sig.scheme)
+    if signing_version == 1:
+        unsigned = sections_unsigned_by_v1(constitution)
+        if unsigned:
+            logger.warning(
+                "constitution_sig_v1 signature does not cover %s; refusing to "
+                "trust unsigned rules. Re-sign with constitution_sig_v2.",
+                ", ".join(unsigned),
+            )
+            return False
     signable_dict = constitution_to_signable_dict(constitution, signing_version=signing_version)
     signable_dict = sanitize_for_signing(signable_dict)
     data = canonical_json_bytes(signable_dict)

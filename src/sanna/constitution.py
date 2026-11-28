@@ -32,6 +32,13 @@ class SannaConstitutionError(Exception):
     pass
 
 
+class SannaV1SigningError(SannaConstitutionError, ValueError):
+    """Raised when new ``constitution_sig_v1`` signing would leave authored
+    governance sections (e.g. CLI/API permissions, composition) outside the
+    frozen v1 signed form. Use signing_version=2 instead."""
+    pass
+
+
 # =============================================================================
 # CONSTANTS
 # =============================================================================
@@ -1732,6 +1739,40 @@ def constitution_to_signable_dict(constitution: Constitution, signing_version: i
         raise ValueError(f"Unsupported signing_version: {signing_version}")
 
 
+# Authored governance sections the v2 signed form covers (whenever present,
+# even at defaults) but the frozen v1 form never signs. Kept in v2 emit order.
+# tests/test_v1_signing_guard.py pins this against the actual v1/v2 forms.
+_V1_UNSIGNED_SECTIONS = ("composition", "cli_permissions", "api_permissions")
+
+
+def sections_unsigned_by_v1(constitution: Constitution) -> list[str]:
+    """Return authored top-level sections the frozen v1 signed form omits.
+
+    A section counts when present (not None), including at its defaults.
+    Empty for every genuine historical v1 policy.
+    """
+    return [
+        name for name in _V1_UNSIGNED_SECTIONS
+        if getattr(constitution, name, None) is not None
+    ]
+
+
+def ensure_v1_signable(constitution: Constitution) -> None:
+    """Refuse new v1 signing when it would leave authored policy unsigned.
+
+    Raises:
+        SannaV1SigningError: naming the omitted sections and the v2 remedy.
+    """
+    omitted = sections_unsigned_by_v1(constitution)
+    if omitted:
+        raise SannaV1SigningError(
+            "Refusing to sign with constitution_sig_v1: the frozen v1 signed "
+            f"form omits authored section(s) {', '.join(omitted)}, which would "
+            "be left unsigned. Sign with signing_version=2 "
+            "(constitution_sig_v2, the default) instead."
+        )
+
+
 def sign_constitution(
     constitution: Constitution,
     private_key_path: Optional[str] = None,
@@ -1746,7 +1787,15 @@ def sign_constitution(
         signed_by: Optional identity of the signer.
         signing_version: Canonical form version. 2 (default) for the unified cross-SDK
             form; 1 for legacy per-SDK form. See spec Section 5.3.
+
+    Raises:
+        SannaV1SigningError: signing_version=1 with a key, and the constitution
+            authors sections the v1 form does not sign (CLI/API permissions,
+            composition). Raised before the key is loaded or anything is built.
     """
+    if private_key_path is not None and signing_version == 1:
+        ensure_v1_signable(constitution)
+
     policy_hash = compute_constitution_hash(constitution)
 
     prov_signature = None

@@ -629,19 +629,31 @@ class TestPolicyPreservation:
         assert authored.reasoning is not None and authored.reasoning.judge is not None
 
     @pytest.mark.parametrize("suffix", [".yaml", ".json"])
-    @pytest.mark.parametrize("signing_version", [1, 2])
-    def test_sign_save_approve_reload_preserves_policy_and_signatures(
-        self, tmp_path, suffix, signing_version,
-    ):
+    def test_v1_signing_of_rich_policy_is_refused_before_write(self, tmp_path, suffix):
+        """Supersedes the former rich-v1 persistence case: the frozen v1 form
+        omits CLI/API permissions and composition, so v1 signing is refused."""
+        from sanna.constitution import SannaV1SigningError
+
+        authored = parse_constitution(_policy_data())
+        priv, _ = generate_keypair(tmp_path / "author")
+        path = tmp_path / f"constitution{suffix}"
+        with pytest.raises(SannaV1SigningError, match="signing_version=2"):
+            save_constitution(
+                sign_constitution(authored, private_key_path=str(priv), signing_version=1),
+                path,
+            )
+        assert not path.exists()
+
+    @pytest.mark.parametrize("suffix", [".yaml", ".json"])
+    def test_sign_save_approve_reload_preserves_policy_and_signatures(self, tmp_path, suffix):
         authored = parse_constitution(_policy_data())
         author_priv, author_pub = generate_keypair(tmp_path / "author")
         approver_priv, approver_pub = generate_keypair(tmp_path / "approver")
         path = tmp_path / f"constitution{suffix}"
 
-        # Sign: returned object and saved file both keep the authored policy.
-        signed = sign_constitution(
-            authored, private_key_path=str(author_priv), signing_version=signing_version,
-        )
+        # Sign (v2 default; rich-policy v1 signing is refused, see test above):
+        # returned object and saved file both keep the authored policy.
+        signed = sign_constitution(authored, private_key_path=str(author_priv))
         _assert_policy_matches_authored(signed, authored)
         save_constitution(signed, path)
         assert validate_against_schema(_read_saved(path)) == []
@@ -649,7 +661,7 @@ class TestPolicyPreservation:
         signed_back = load_constitution(path, validate=True)
         _assert_policy_matches_authored(signed_back, authored)
         assert signed_back.policy_hash == compute_constitution_hash(authored)
-        assert signed_back.provenance.signature.scheme == f"constitution_sig_v{signing_version}"
+        assert signed_back.provenance.signature.scheme == "constitution_sig_v2"
         assert verify_constitution_full(signed_back, str(author_pub)) is True
 
         # Approve (verifying the author signature) with a distinct approver key.
@@ -678,16 +690,15 @@ class TestPolicyPreservation:
         ) is False
 
         # Tamper: the v2 author signature binds CLI/API rules and composition.
-        if signing_version == 2:
-            cp, ap = approved_back.cli_permissions, approved_back.api_permissions
-            for tampered in (
-                replace(approved_back, cli_permissions=None),
-                replace(approved_back, cli_permissions=replace(cp, commands=cp.commands[:-1])),
-                replace(approved_back, api_permissions=None),
-                replace(approved_back, api_permissions=replace(ap, endpoints=ap.endpoints[:-1])),
-                replace(approved_back, composition=None),
-            ):
-                assert verify_constitution_full(tampered, str(author_pub)) is False
+        cp, ap = approved_back.cli_permissions, approved_back.api_permissions
+        for tampered in (
+            replace(approved_back, cli_permissions=None),
+            replace(approved_back, cli_permissions=replace(cp, commands=cp.commands[:-1])),
+            replace(approved_back, api_permissions=None),
+            replace(approved_back, api_permissions=replace(ap, endpoints=ap.endpoints[:-1])),
+            replace(approved_back, composition=None),
+        ):
+            assert verify_constitution_full(tampered, str(author_pub)) is False
 
     @pytest.mark.parametrize("suffix", [".yaml", ".json"])
     @pytest.mark.parametrize(
