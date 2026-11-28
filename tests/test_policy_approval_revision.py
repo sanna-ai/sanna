@@ -96,6 +96,27 @@ def _policy_data() -> dict:
     }
 
 
+# Sections the v1 signed form does not cover; a v1 signature must not be
+# created over a policy that carries them.
+_V1_UNCOVERED_SECTIONS = ("composition", "cli_permissions", "api_permissions")
+
+
+def _v1_policy_data() -> dict:
+    """Basic typed policy that is fully representable under constitution_sig_v1
+    (no CLI/API permissions or composition)."""
+    data = _policy_data()
+    for key in _V1_UNCOVERED_SECTIONS:
+        data.pop(key)
+    return data
+
+
+def _sign_v1(author_priv):
+    """Fresh v1 signature via the normal signing API over a v1-representable policy."""
+    authored = parse_constitution(_v1_policy_data())
+    assert all(getattr(authored, key) is None for key in _V1_UNCOVERED_SECTIONS)
+    return sign_constitution(authored, private_key_path=str(author_priv), signing_version=1)
+
+
 def _edit_cli(data):
     data["cli_permissions"]["commands"][0]["authority"] = "cannot_execute"
 
@@ -740,10 +761,7 @@ class TestMcpRevisionBinding:
 
     def test_v1_revision_with_exact_digest_not_approved(self, tmp_path, keys):
         path = tmp_path / "v1.yaml"
-        signed = sign_constitution(
-            parse_constitution(_policy_data()), private_key_path=str(keys["author_priv"]),
-            signing_version=1,
-        )
+        signed = _sign_v1(keys["author_priv"])
         rec = _exact_record(signed, keys["approver_priv"])
         save_constitution(replace(signed, approval=ApprovalChain(records=[rec])), path)
         result = self._check(path, keys)
@@ -887,10 +905,7 @@ class TestApproverKeyConfirmation:
 
 class TestAuthorAuthenticatedRevision:
     def _write_v1(self, path, keys):
-        signed = sign_constitution(
-            parse_constitution(_policy_data()), private_key_path=str(keys["author_priv"]),
-            signing_version=1,
-        )
+        signed = _sign_v1(keys["author_priv"])
         save_constitution(signed, path)
         return signed
 
