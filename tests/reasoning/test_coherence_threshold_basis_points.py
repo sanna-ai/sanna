@@ -191,10 +191,21 @@ class _FixedScoreClient:
 
 def _direct_check(monkeypatch, threshold, score):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key-not-real")
+    from sanna.reasoning.checks import glc_005_coherence
     from sanna.reasoning.checks import LLMCoherenceCheck
 
+    # Inject the deterministic fake via the module-local factory so construction
+    # never builds a real HTTP client (httpx is optional and absent in the
+    # minimal install).
+    fake = _FixedScoreClient(score)
+    monkeypatch.setattr(
+        glc_005_coherence,
+        "create_llm_client",
+        lambda provider, api_key, model=None: fake,
+    )
+
     check = LLMCoherenceCheck({"score_threshold": threshold})
-    check.client = _FixedScoreClient(score)
+    assert check.client is fake
     return check
 
 
