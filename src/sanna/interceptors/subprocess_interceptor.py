@@ -48,6 +48,7 @@ path between check and exec) cannot be prevented in userspace.
 
 from __future__ import annotations
 
+import copy
 import errno
 import logging
 import os
@@ -61,7 +62,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from ..constitution import load_constitution, constitution_to_receipt_ref
+from ..constitution import (
+    load_constitution,
+    constitution_to_receipt_ref,
+    compute_constitution_hash,
+)
 from ..hashing import hash_obj, hash_text, EMPTY_HASH
 from ..receipt import (
     generate_receipt,
@@ -182,8 +187,17 @@ def patch_subprocess(
 
     constitution = load_constitution(constitution_path)
 
+    # One reference for the session: manifest, anomaly and ordinary receipts
+    # all name the same loaded policy.
+    constitution_ref = None
+    try:
+        constitution_ref = _build_cli_constitution_ref(constitution)
+    except Exception:
+        logger.debug("Could not build constitution_ref", exc_info=True)
+
     _state.update({
         "constitution": constitution,
+        "constitution_ref": constitution_ref,
         "constitution_path": constitution_path,
         "sink": sink,
         "agent_id": agent_id,
@@ -249,8 +263,10 @@ def patch_subprocess(
         _emit_cli_session_manifest()
     except Exception as exc:
         if mode == "enforce":
-            _patched = False
-            unpatch_subprocess()
+            # Roll back unconditionally: restore every original captured
+            # above and clear state, so no governed wrapper outlives the
+            # rejected start and a retry captures the real originals.
+            _rollback_patches()
             raise RuntimeError(
                 f"sanna CLI interceptor: failed to emit session_manifest "
                 f"receipt in enforce mode; refusing to start. Cause: {exc}"
@@ -282,28 +298,76 @@ def unpatch_subprocess() -> None:
     For untrusted code isolation, use the SannaGateway architecture
     (out-of-process MCP enforcement proxy) instead.
     """
-    global _patched
-
     if not _patched:
         return
+    _rollback_patches()
 
-    subprocess.run = _originals["subprocess.run"]
-    subprocess.Popen = _originals["subprocess.Popen"]
-    subprocess.call = _originals["subprocess.call"]
-    subprocess.check_call = _originals["subprocess.check_call"]
-    subprocess.check_output = _originals["subprocess.check_output"]
-    os.system = _originals["os.system"]
 
-    # Restore os.exec*, os.spawn*, os.popen
+def _rollback_patches() -> None:
+    """Restore every captured original and clear all interceptor state.
+
+    Unconditional (does not consult ``_patched``), so a failed start can
+    undo whatever it installed.
+    """
+    global _patched
+
     for key, orig in _originals.items():
-        if key.startswith("os.") and key != "os.system":
-            attr_name = key.split(".", 1)[1]
-            setattr(os, attr_name, orig)
+        mod_name, attr_name = key.split(".", 1)
+        setattr(subprocess if mod_name == "subprocess" else os, attr_name, orig)
 
     _originals.clear()
     _state.clear()
     _patched_os_funcs.clear()
     _patched = False
+
+
+# =============================================================================
+# CONSTITUTION REFERENCE
+# =============================================================================
+
+def _build_cli_constitution_ref(constitution) -> dict:
+    """constitution_ref naming the loaded policy; built once at startup.
+
+    A stored ``policy_hash`` (hashed or signed policy) keeps the established
+    ``constitution_to_receipt_ref`` reference unchanged. An authored policy
+    loaded without one is named by the canonical core hash of the policy
+    actually loaded (``compute_constitution_hash``, the value a stored hash
+    is checked against on load), in the same shape. The interceptor holds no
+    trusted author key, so the author signature is never checked here:
+    ``signature_verified`` is ``"no_signature"`` or ``None`` (present,
+    unchecked), and no approval is claimed. The loaded constitution is not
+    modified.
+    """
+    if constitution.policy_hash:
+        return constitution_to_receipt_ref(constitution)
+
+    provenance = constitution.provenance
+    ref = {
+        "document_id": f"{constitution.identity.agent_name}/{constitution.schema_version}",
+        "policy_hash": compute_constitution_hash(constitution),
+        "version": constitution.schema_version,
+        "approved_by": provenance.approved_by,
+        "approval_date": provenance.approval_date,
+        "approval_method": provenance.approval_method,
+    }
+    sig = provenance.signature
+    if sig is not None and isinstance(sig.value, str) and sig.value:
+        ref["signature"] = sig.value
+        ref["key_id"] = sig.key_id
+        ref["signed_by"] = sig.signed_by
+        ref["signed_at"] = sig.signed_at
+        ref["scheme"] = sig.scheme
+        ref["signature_verified"] = None
+    else:
+        ref["signature_verified"] = "no_signature"
+    ref["constitution_approval"] = {"status": "unapproved"}
+    return ref
+
+
+def _session_constitution_ref() -> Optional[dict]:
+    """A private copy of the session's constitution_ref for one receipt."""
+    ref = _state.get("constitution_ref")
+    return copy.deepcopy(ref) if ref is not None else None
 
 
 # =============================================================================
@@ -670,12 +734,7 @@ def _emit_receipt(
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
-    # Build constitution_ref
-    constitution_ref = None
-    try:
-        constitution_ref = constitution_to_receipt_ref(_state["constitution"])
-    except Exception:
-        logger.debug("Could not build constitution_ref", exc_info=True)
+    constitution_ref = _session_constitution_ref()
 
     # Build receipt extensions
     receipt_extensions = {
@@ -767,17 +826,22 @@ def _enforce_decision(
 
     if decision.decision == "halt" and _state["mode"] == "enforce":
         # SAN-397: substitute cli_invocation_anomaly for suppressed commands
-        # when constitution opts in via anomaly_tracking.cli
+        # when constitution opts in via anomaly_tracking.cli. Keyed on the
+        # evaluator's first-matching rule, not the bare executable: a halt
+        # from the strict default, an invariant or script inspection is not
+        # a manifest-declared suppression even when another rule for the
+        # same executable is suppressed.
         constitution = _state.get("constitution")
         ab = getattr(constitution, "authority_boundaries", None) if constitution else None
         anomaly_tracking = getattr(ab, "anomaly_tracking", None) if ab else None
+        selector = _suppressed_selector(decision)
         if (
             anomaly_tracking is not None
             and anomaly_tracking.cli
-            and binary_name in _state.get("suppressed_patterns", set())
+            and selector is not None
             and _state.get("manifest_full_fingerprint")
         ):
-            _emit_cli_invocation_anomaly(binary_name)
+            _emit_cli_invocation_anomaly(selector)
             raise FileNotFoundError(
                 errno.ENOENT,
                 os.strerror(errno.ENOENT),
@@ -824,6 +888,14 @@ def _enforce_decision(
         )
 
         raise PermissionError(f"Escalation required: {decision.reason}")
+
+
+def _suppressed_selector(decision: CliAuthorityDecision) -> Optional[str]:
+    """Manifest selector of the decision's matched rule when that rule is suppressed."""
+    index = decision.command_index
+    if index is None:
+        return None
+    return _state.get("suppressed_cli_selectors", {}).get(index)
 
 
 def _compute_action_hash(result) -> str:
@@ -1787,18 +1859,22 @@ def _emit_cli_session_manifest() -> None:
     surfaces=['cli'], event_type='session_manifest', invariants_scope='none',
     enforcement=null, enforcement_surface='cli_interceptor'.
     """
-    from ..manifest import generate_manifest, get_suppressed_patterns
+    from ..manifest import generate_manifest, suppressed_cli_rule_selectors
     from ..middleware import generate_constitution_receipt, build_trace_data
 
     constitution = _state["constitution"]
     sink = _state["sink"]
     content_mode = _state.get("content_mode") or None
 
+    # Anomaly linkage anchor: set below only once this manifest was generated
+    # and acknowledged by the sink.
+    _state["manifest_full_fingerprint"] = None
+
     # SAN-487: source enforcement state directly from constitution. Do NOT read
-    # from manifest_ext -- that's subject to content_mode redaction. Population
-    # happens BEFORE generate_manifest so the cache is populated even if
-    # manifest generation fails.
-    _state["suppressed_patterns"] = get_suppressed_patterns(constitution, "cli")
+    # from manifest_ext -- that's subject to content_mode redaction. These are
+    # the raw selectors of suppressed rules, keyed by rule position, from the
+    # same derivation generate_manifest uses for the cli surface.
+    _state["suppressed_cli_selectors"] = suppressed_cli_rule_selectors(constitution)
 
     try:
         manifest_ext = generate_manifest(
@@ -1824,11 +1900,7 @@ def _emit_cli_session_manifest() -> None:
         output="",
     )
 
-    constitution_ref = None
-    try:
-        constitution_ref = constitution_to_receipt_ref(constitution)
-    except Exception:
-        logger.debug("Could not build constitution_ref for CLI manifest", exc_info=True)
+    constitution_ref = _session_constitution_ref()
 
     receipt = generate_constitution_receipt(
         trace_data,
@@ -1854,7 +1926,7 @@ def _emit_cli_session_manifest() -> None:
 
     # SAN-397: capture manifest fingerprint for anomaly chaining (before signing,
     # matching gateway pattern at server.py:2542)
-    _state["manifest_full_fingerprint"] = receipt.get("full_fingerprint")
+    manifest_fingerprint = receipt.get("full_fingerprint")
 
     signing_key = _state.get("signing_key")
     if signing_key is not None:
@@ -1865,13 +1937,20 @@ def _emit_cli_session_manifest() -> None:
     if not result.ok:
         raise RuntimeError(f"CLI manifest sink reported failures: {result.errors}")
 
+    # Anomalies may only name a manifest that was generated (its cli surface
+    # lists the selectors) and stored. A FAIL placeholder has no cli surface.
+    if status_override == "PASS":
+        _state["manifest_full_fingerprint"] = manifest_fingerprint
 
-def _emit_cli_invocation_anomaly(binary_name: str) -> None:
+
+def _emit_cli_invocation_anomaly(selector: str) -> None:
     """Emit cli_invocation_anomaly receipt for a suppressed command attempt (SAN-397).
 
     Mirrors gateway _emit_invocation_anomaly (server.py:2561).
     Extension namespace: com.sanna.anomaly with attempted_command field
-    per SAN-395 Section 2.22.2.
+    per SAN-395 Section 2.22.2. ``selector`` is the parent manifest's
+    selector for the matched suppressed rule (spec Section 2.20.4), derived
+    from policy only; runtime argv is never part of the evidence.
     """
     from ..manifest import generate_manifest  # noqa: F401 (kept for future use)
     from ..middleware import generate_constitution_receipt, build_trace_data
@@ -1887,7 +1966,8 @@ def _emit_cli_invocation_anomaly(binary_name: str) -> None:
 
     # Spec 2.22.5: inputs.query carries the same treated name as
     # attempted_command (cleartext only under full / unset content_mode).
-    treated_command = redact_attempted_field(binary_name, content_mode)
+    # The treatment matches the manifest list entry for the same selector.
+    treated_command = redact_attempted_field(selector, content_mode)
 
     correlation_id = f"anomaly-cli-{uuid.uuid4().hex[:12]}"
     trace_data = build_trace_data(
@@ -1897,11 +1977,7 @@ def _emit_cli_invocation_anomaly(binary_name: str) -> None:
         output="",
     )
 
-    constitution_ref = None
-    try:
-        constitution_ref = constitution_to_receipt_ref(constitution)
-    except Exception:
-        logger.debug("Could not build constitution_ref for cli_invocation_anomaly", exc_info=True)
+    constitution_ref = _session_constitution_ref()
 
     enforcement_obj = HaltEvent(
         halted=True,
