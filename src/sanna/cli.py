@@ -646,6 +646,7 @@ def main_hash_constitution():
 
     # Hash only (no Ed25519)
     signed = sign_constitution(constitution)
+    _warn_if_approval_no_longer_binds(signed)
 
     # Determine output path
     if args.output:
@@ -669,6 +670,24 @@ def main_hash_constitution():
     print(f"  sanna-sign-constitution {output_path} --private-key <your-key-id>.key")
 
     return 0
+
+
+def _warn_if_approval_no_longer_binds(constitution) -> None:
+    """Warn (stderr) when a carried-over approval does not bind this revision.
+
+    Re-signing, a change of signing key/authority, or hash-only re-hashing
+    produces a new revision; the old record is kept for inspection but is
+    no longer valid approval anywhere in the SDK.
+    """
+    from .constitution import classify_approval_binding
+    binding = classify_approval_binding(constitution)
+    if binding is not None and not binding.binds_current_revision:
+        print(
+            "Warning: the existing approval record no longer binds this newly "
+            "signed revision and is no longer valid approval. Re-approve with: "
+            "sanna-approve-constitution <file> --approver-key <key> ...",
+            file=sys.stderr,
+        )
 
 
 def main_sign_constitution():
@@ -734,6 +753,15 @@ def main_sign_constitution():
                 print(f"  Scheme:     {sig.scheme}")
         else:
             print("  Status:     UNSIGNED")
+        from .constitution import classify_approval_binding
+        binding = classify_approval_binding(constitution)
+        if binding is None:
+            print("  Approval:   none")
+        else:
+            rec = constitution.approval.current
+            print(f"  Approval:   {rec.status} by {rec.approver_id} — scope {binding.scope}")
+            if not binding.binds_current_revision:
+                print(f"              {binding.describe()}")
         print("=" * 50)
         print()
         print("Validation: PASSED")
@@ -749,6 +777,7 @@ def main_sign_constitution():
         private_key_path=args.private_key,
         signed_by=args.signed_by,
     )
+    _warn_if_approval_no_longer_binds(signed)
 
     # Determine output path and format
     if args.output:
@@ -1288,9 +1317,11 @@ def approve_constitution_cmd():
     parser.add_argument("--version", dest="constitution_version", required=True,
                        help="Human-readable constitution version (e.g., '1', '2.0')")
     parser.add_argument("--author-public-key",
-                       help="Path to author's Ed25519 public key for signature verification")
+                       help="Path to the trusted author's Ed25519 public key (required; "
+                            "the author signature is verified before approval)")
     parser.add_argument("--no-verify", action="store_true",
-                       help="Skip author signature verification (not recommended for production)")
+                       help="Refused: approvals require a verified v2 author signature "
+                            "(kept so existing scripts fail with a clear error)")
     parser.add_argument("--non-interactive", action="store_true",
                        help="Skip interactive confirmation (required when not run from a terminal)")
     parser.add_argument("--tool-version", action="version", version=f"sanna-approve-constitution {TOOL_VERSION}")
@@ -1343,6 +1374,8 @@ def approve_constitution_cmd():
     print(f"  Role:        {record.approver_role}")
     print(f"  Version:     {record.constitution_version}")
     print(f"  Content Hash: {record.content_hash[:16]}...")
+    from .constitution import APPROVAL_BINDING_REVISION_V1
+    print(f"  Binding:     {APPROVAL_BINDING_REVISION_V1} (exact author-signed revision)")
     print(f"  Approved At: {record.approved_at}")
     if record.previous_version_hash:
         print(f"  Previous:    {record.previous_version_hash[:16]}...")

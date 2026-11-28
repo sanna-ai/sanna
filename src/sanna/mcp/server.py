@@ -732,12 +732,17 @@ def sanna_check_constitution_approval(
     the approval is still valid (content hasn't been tampered with).
     Distinguishes between "present" and "verified" for signatures.
 
+    ``approved`` is true only when the record binds this exact revision AND
+    both the author signature and the approval signature verify under the
+    supplied trusted keys. With no or only one key, the claimed record is
+    returned for inspection with ``approved: false`` and a reason.
+
     Args:
         constitution_path: Path to the constitution YAML/JSON file.
-        author_public_key_path: Optional path to author's public key
-            for Ed25519 signature verification.
-        approver_public_key_path: Optional path to approver's public key
-            for approval signature verification.
+        author_public_key_path: Path to the trusted author's public key
+            (required for ``approved: true``).
+        approver_public_key_path: Path to the trusted approver's public key
+            (required for ``approved: true``).
 
     Returns:
         JSON string with approval status, approver details, signature
@@ -746,8 +751,10 @@ def sanna_check_constitution_approval(
     try:
         from sanna.constitution import (
             load_constitution,
-            compute_content_hash,
+            classify_approval_binding,
             _approval_record_to_signable_dict,
+            APPROVAL_SCOPE_LEGACY_CORE_POLICY,
+            LEGACY_APPROVAL_NOT_COVERED,
             SannaConstitutionError,
         )
         from sanna.crypto import verify_constitution_full, verify_signature, load_public_key
@@ -827,30 +834,9 @@ def sanna_check_constitution_approval(
                 },
             })
 
-        # Verify content hash
-        computed_hash = compute_content_hash(constitution)
-        content_hash_valid = record.content_hash == computed_hash
-
-        if not content_hash_valid:
-            return json.dumps({
-                "approved": False,
-                "approval_status": record.status,
-                "reason": (
-                    "Constitution content has been modified since approval. "
-                    "Content hash mismatch."
-                ),
-                "content_hash_valid": False,
-                "expected_hash": record.content_hash,
-                "actual_hash": computed_hash,
-                "author_signature": {
-                    "present": author_sig_present,
-                    "verified": author_sig_verified,
-                },
-                "approval_signature": {
-                    "present": approval_sig_present,
-                    "verified": None,
-                },
-            })
+        # Verify the record binds this exact author-signed revision
+        binding = classify_approval_binding(constitution, record)
+        content_hash_valid = binding.binds_current_revision
 
         # Approval signature: present vs verified
         approval_sig_verified = None  # null = no key provided
@@ -865,12 +851,62 @@ def sanna_check_constitution_approval(
             except Exception:  # Broad catch: crypto verification failure → not verified
                 approval_sig_verified = False
 
+        if binding.scope == APPROVAL_SCOPE_LEGACY_CORE_POLICY:
+            # Safe legacy inspection: expose the record and its limited
+            # scope, but never report it as approval of this revision.
+            return json.dumps({
+                "approved": False,
+                "approval_status": record.status,
+                "approval_scope": binding.scope,
+                "approval_binding": binding.binding,
+                "reason": binding.describe() + ".",
+                "content_hash_valid": False,
+                "legacy_approval": {
+                    "approver_id": record.approver_id,
+                    "approver_role": record.approver_role,
+                    "approved_at": record.approved_at,
+                    "constitution_version": record.constitution_version,
+                    "content_hash": record.content_hash,
+                    "core_policy_hash_valid": True,
+                    "not_covered": list(LEGACY_APPROVAL_NOT_COVERED),
+                },
+                "author_signature": {
+                    "present": author_sig_present,
+                    "verified": author_sig_verified,
+                },
+                "approval_signature": {
+                    "present": approval_sig_present,
+                    "verified": approval_sig_verified,
+                },
+            })
+
+        if not content_hash_valid:
+            return json.dumps({
+                "approved": False,
+                "approval_status": record.status,
+                "approval_scope": binding.scope,
+                "approval_binding": None,
+                "reason": "Content hash mismatch: " + binding.describe() + ".",
+                "content_hash_valid": False,
+                "expected_hash": record.content_hash,
+                "actual_hash": binding.revision_hash,
+                "author_signature": {
+                    "present": author_sig_present,
+                    "verified": author_sig_verified,
+                },
+                "approval_signature": {
+                    "present": approval_sig_present,
+                    "verified": None,
+                },
+            })
+
         # If keys provided and verification failed, report not approved
         if author_public_key_path and author_sig_verified is False:
             return json.dumps({
                 "approved": False,
                 "approval_status": record.status,
                 "reason": "Author signature verification failed.",
+                "approval_scope": binding.scope,
                 "content_hash_valid": content_hash_valid,
                 "author_signature": {
                     "present": author_sig_present,
@@ -887,6 +923,7 @@ def sanna_check_constitution_approval(
                 "approved": False,
                 "approval_status": record.status,
                 "reason": "Approval signature verification failed.",
+                "approval_scope": binding.scope,
                 "content_hash_valid": content_hash_valid,
                 "author_signature": {
                     "present": author_sig_present,
@@ -898,9 +935,15 @@ def sanna_check_constitution_approval(
                 },
             })
 
-        return json.dumps({
-            "approved": True,
+        # Positive authority decision only when BOTH the author signature and
+        # the approval signature verified under the supplied trusted keys.
+        # Otherwise the record's claim is reported for inspection only.
+        fully_verified = author_sig_verified is True and approval_sig_verified is True
+        result = {
+            "approved": fully_verified,
             "approval_status": record.status,
+            "approval_scope": binding.scope,
+            "approval_binding": binding.binding,
             "approver_id": record.approver_id,
             "approver_role": record.approver_role,
             "approved_at": record.approved_at,
@@ -914,7 +957,24 @@ def sanna_check_constitution_approval(
                 "present": approval_sig_present,
                 "verified": approval_sig_verified,
             },
-        })
+        }
+        if not fully_verified:
+            unverified = []
+            if author_sig_verified is not True:
+                unverified.append(
+                    "author signature (supply author_public_key_path)"
+                    if not author_public_key_path
+                    else "author signature (no author signature present)"
+                )
+            if approval_sig_verified is not True:
+                unverified.append("approval signature (supply approver_public_key_path)")
+            result["reason"] = (
+                "Approval claimed for the exact revision but not verified: "
+                + " and ".join(unverified)
+                + ". approved=true requires both signatures verified under "
+                "trusted keys."
+            )
+        return json.dumps(result)
 
     except Exception as e:  # Broad catch: MCP tool must return JSON, never raise
         logger.exception("sanna_check_constitution_approval failed")

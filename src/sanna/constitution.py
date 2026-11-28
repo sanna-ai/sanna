@@ -419,8 +419,11 @@ class ApprovalRecord:
 
     The approval_signature is an Ed25519 signature over the canonical JSON
     of all fields EXCEPT approval_signature itself (same pattern as receipt
-    signatures).  The content_hash binds the approval to the specific
-    constitution content at the time of approval.
+    signatures).  The content_hash binds the approval to the exact
+    author-signed revision at the time of approval (see
+    ``compute_approval_revision_hash``). Legacy records whose content_hash is
+    the core ``policy_hash`` are recognised by ``classify_approval_binding``
+    with limited scope and never count as approval of the current revision.
     """
     status: str               # "approved" | "pending" | "revoked"
     approver_id: str          # Email or identifier of approver
@@ -428,7 +431,7 @@ class ApprovalRecord:
     approved_at: str          # ISO 8601 timestamp
     approval_signature: str   # Base64-encoded Ed25519 signature
     constitution_version: str # Human-readable version (e.g., "3", "1.2.0")
-    content_hash: str         # SHA-256 hash of constitution content AT approval time
+    content_hash: str         # 64-hex revision digest AT approval time (legacy: core policy_hash)
     previous_version_hash: Optional[str] = None  # Links to prior version
 
 
@@ -1498,20 +1501,209 @@ def compute_constitution_hash(constitution: Constitution) -> str:
     return hashlib.sha256(canonical_json_bytes(hashable)).hexdigest()
 
 
+# -----------------------------------------------------------------------------
+# Approval binding (exact author-signed revision)
+# -----------------------------------------------------------------------------
+
+#: Domain-separation / version tag hashed into every revision approval digest.
+#: Bump the suffix (``.v2``) if the revision material ever changes shape.
+APPROVAL_BINDING_REVISION_V1 = "sanna.constitution.approval.revision.v1"
+
+#: ``content_hash`` equals the domain-separated digest of this exact revision.
+APPROVAL_SCOPE_EXACT_REVISION = "exact_revision"
+#: ``content_hash`` equals only the pre-revision-binding core policy hash.
+APPROVAL_SCOPE_LEGACY_CORE_POLICY = "legacy_core_policy"
+#: ``content_hash`` matches neither: stale, copied or tampered approval.
+APPROVAL_SCOPE_UNBOUND = "unbound"
+
+#: Revision material a legacy (core-policy-hash) approval does NOT cover.
+LEGACY_APPROVAL_NOT_COVERED = (
+    "provenance",            # authored_by / approved_by / approval_* / change_history
+    "author_signature",      # signature value, key_id (authority), signed_by/at, scheme
+    "schema_version",
+    "version",
+    "policy_hash",
+    "composition",
+    "cli_permissions",
+    "api_permissions",
+    "escalation_targets",
+)
+
+
+def _approval_revision_material(constitution: Constitution) -> dict:
+    """The exact author-signed revision, excluding only the approval block.
+
+    Uses the full v2 canonical form (every effective policy section plus
+    provenance and signature metadata) regardless of which scheme signed the
+    document, and re-inserts the author signature value so that re-signing
+    or a change of signing authority yields a different revision.
+    """
+    material = _constitution_to_signable_dict_v2(constitution)
+    sig = constitution.provenance.signature
+    if sig is not None:
+        material["provenance"]["signature"]["value"] = sig.value
+    return material
+
+
+def compute_approval_revision_hash(constitution: Constitution) -> str:
+    """Domain-separated SHA-256 (64 hex) of the exact author-signed revision.
+
+    The hashed input is the Sanna Canonical JSON of
+    ``{"binding": APPROVAL_BINDING_REVISION_V1, "revision": <material>}``, so
+    the digest can never coincide with ``policy_hash`` (which hashes a
+    different, narrower object) or with any other Sanna hash.
+
+    Covers all effective policy, provenance, schema/document version,
+    policy_hash and the author signature block. Excludes the approval block.
+    """
+    from .hashing import canonical_json_bytes
+    envelope = {
+        "binding": APPROVAL_BINDING_REVISION_V1,
+        "revision": _approval_revision_material(constitution),
+    }
+    return hashlib.sha256(canonical_json_bytes(envelope)).hexdigest()
+
+
+def compute_legacy_approval_hash(constitution: Constitution) -> str:
+    """The pre-revision-binding approval hash (== core ``policy_hash``).
+
+    Only used to *recognise* legacy approval records; never written into
+    new records. A match proves the core policy was approved, nothing more
+    (see ``LEGACY_APPROVAL_NOT_COVERED``).
+    """
+    return compute_constitution_hash(constitution)
+
+
 def compute_content_hash(constitution: Constitution) -> str:
     """Compute SHA-256 hash of constitution content EXCLUDING the approval block.
 
-    This is the machine-verifiable identifier used in approval records.
     It covers the same fields as ``compute_constitution_hash`` (identity,
     boundaries, trust_tiers, halt_conditions, invariants, authority_boundaries,
     trusted_sources) — content that defines governance rules.
 
     The content_hash is distinct from policy_hash only conceptually:
     policy_hash is set by ``sign_constitution()`` and is the same computation.
-    ``compute_content_hash()`` is a semantic alias that makes the approval
-    workflow's intent explicit.
+
+    Note: this is the hash carried by *legacy* approval records. New approval
+    records bind ``compute_approval_revision_hash`` (the exact author-signed
+    revision); verify records with ``classify_approval_binding``.
     """
     return compute_constitution_hash(constitution)
+
+
+def _exact_approval_signature_gap(constitution: Constitution) -> Optional[str]:
+    """Why this revision cannot carry an exact approval, or None if it can.
+
+    The single v2 guard for exact approvals: the revision must carry an
+    author signature under ``constitution_sig_v2`` — the only scheme whose
+    signed material covers every section the approval digest covers (v1 omits
+    CLI/API permissions and composition). Cryptographic verification against
+    a trusted author key is done by the caller that holds that key.
+    """
+    sig = constitution.provenance.signature
+    if sig is None or not sig.value:
+        return (
+            "the revision has no author signature; sign it with "
+            "`sanna-sign-constitution --private-key <author key>` and re-approve"
+        )
+    from .crypto import _parse_signing_version
+    try:
+        version = _parse_signing_version(sig.scheme or "")
+    except ValueError:
+        version = None
+    if version != 2:
+        return (
+            f"the author signature uses {sig.scheme!r}, which does not authenticate "
+            "the full revision (CLI/API permissions, composition); re-sign it with "
+            "`sanna-sign-constitution --private-key <author key>` "
+            "(constitution_sig_v2) and re-approve"
+        )
+    return None
+
+
+@dataclass(frozen=True)
+class ApprovalBinding:
+    """What an approval record's ``content_hash`` actually binds to."""
+    scope: str            # APPROVAL_SCOPE_*
+    recorded_hash: str    # record.content_hash
+    revision_hash: str    # digest of the current exact revision
+    legacy_hash: str      # current core policy hash
+    reason: Optional[str] = None  # why a revision-digest match is still unbound
+
+    @property
+    def binds_current_revision(self) -> bool:
+        """True only for an approval of this exact author-signed revision."""
+        return self.scope == APPROVAL_SCOPE_EXACT_REVISION
+
+    @property
+    def is_legacy(self) -> bool:
+        return self.scope == APPROVAL_SCOPE_LEGACY_CORE_POLICY
+
+    @property
+    def binding(self) -> Optional[str]:
+        if self.scope == APPROVAL_SCOPE_EXACT_REVISION:
+            return APPROVAL_BINDING_REVISION_V1
+        if self.scope == APPROVAL_SCOPE_LEGACY_CORE_POLICY:
+            return "legacy_policy_hash"
+        return None
+
+    def describe(self) -> str:
+        if self.scope == APPROVAL_SCOPE_EXACT_REVISION:
+            return f"binds exact revision ({APPROVAL_BINDING_REVISION_V1})"
+        if self.scope == APPROVAL_SCOPE_LEGACY_CORE_POLICY:
+            return (
+                "LEGACY approval: content_hash matches only the core policy_hash "
+                "(pre-revision binding). It does not cover "
+                + ", ".join(LEGACY_APPROVAL_NOT_COVERED)
+                + " and is NOT an approval of this exact revision; re-approve to "
+                "bind the current revision"
+            )
+        if self.reason:
+            return (
+                "approval does not bind an author-authenticated exact revision: "
+                f"{self.reason}; re-approval required"
+            )
+        return (
+            f"recorded {self.recorded_hash[:16]}..., computed "
+            f"{self.revision_hash[:16]}... — approval does not bind this exact "
+            "author-signed revision (content, provenance or signature changed "
+            "or tampered since approval); re-approval required"
+        )
+
+
+def classify_approval_binding(
+    constitution: Constitution,
+    record: Optional[ApprovalRecord] = None,
+) -> Optional[ApprovalBinding]:
+    """Classify ``record`` (default: current record) against ``constitution``.
+
+    Returns None when there is no record. Only ``APPROVAL_SCOPE_EXACT_REVISION``
+    means the current revision is approved, and it requires the revision to
+    carry a v2 author signature (see ``_exact_approval_signature_gap``).
+    Callers holding the trusted author key must still verify that signature.
+    """
+    if record is None:
+        if constitution.approval is None or constitution.approval.current is None:
+            return None
+        record = constitution.approval.current
+    recorded = record.content_hash if isinstance(record.content_hash, str) else ""
+    revision_hash = compute_approval_revision_hash(constitution)
+    legacy_hash = compute_legacy_approval_hash(constitution)
+    reason = None
+    if recorded and recorded == revision_hash:
+        reason = _exact_approval_signature_gap(constitution)
+        scope = APPROVAL_SCOPE_UNBOUND if reason else APPROVAL_SCOPE_EXACT_REVISION
+    elif recorded and recorded == legacy_hash:
+        scope = APPROVAL_SCOPE_LEGACY_CORE_POLICY
+    else:
+        scope = APPROVAL_SCOPE_UNBOUND
+    return ApprovalBinding(
+        scope=scope,
+        recorded_hash=recorded,
+        revision_hash=revision_hash,
+        legacy_hash=legacy_hash,
+        reason=reason,
+    )
 
 
 def _constitution_to_signable_dict_v1(constitution: Constitution) -> dict:
@@ -1993,23 +2185,31 @@ def approve_constitution(
 ) -> ApprovalRecord:
     """Approve a constitution by signing it with the approver's key.
 
+    The record's ``content_hash`` binds the exact author-signed revision
+    (``compute_approval_revision_hash``): any later change to policy,
+    provenance, document version or the author signature/authority —
+    including a plain re-sign — requires a fresh approval.
+
     Args:
         constitution_path: Path to the constitution YAML/JSON file.
         approver_private_key: Path to Ed25519 private key PEM file.
         approver_id: Email or identifier of the approver.
         approver_role: Human-readable role (e.g., "VP Risk").
         constitution_version: Human-readable version string.
-        author_public_key_path: Path to author's Ed25519 public key for
-            signature verification. Required when verify_author_sig is True.
-        verify_author_sig: If True (default), cryptographically verify the
-            author's signature before writing the approval record.
+        author_public_key_path: Path to the trusted author's Ed25519 public
+            key. Required: the author signature is always verified, and must
+            use ``constitution_sig_v2`` (v1-signed revisions must be re-signed).
+        verify_author_sig: Kept for signature compatibility. Must be True;
+            False is refused because an unverified revision cannot be
+            approved exactly.
 
     Returns:
         The ApprovalRecord that was created and embedded in the constitution.
 
     Raises:
         SannaConstitutionError: If constitution is not signed by author,
-            or if signature verification fails.
+            author verification is skipped or fails, or the author signature
+            is not constitution_sig_v2.
         FileNotFoundError: If constitution or key file not found.
     """
     import warnings
@@ -2032,26 +2232,31 @@ def approve_constitution(
             "Run `sanna-sign-constitution` first."
         )
 
-    # 2b. Cryptographic verification of author signature (HIGH-06)
-    if verify_author_sig:
-        if not author_public_key_path:
-            raise SannaConstitutionError(
-                "Author public key required for signature verification. "
-                "Provide author_public_key_path or pass verify_author_sig=False."
-            )
-        from .crypto import verify_constitution_full
-        if not verify_constitution_full(constitution, str(author_public_key_path)):
-            raise SannaConstitutionError(
-                "Author signature verification failed. The constitution "
-                "may have been tampered with since signing."
-            )
-    else:
-        warnings.warn(
-            "Approving constitution without verifying author signature "
-            "(verify_author_sig=False). For production governance, always "
-            "verify before approving.",
-            stacklevel=2,
+    # 2b. Cryptographic verification of author signature (HIGH-06).
+    # An exact-revision approval is only issued for a revision the author
+    # demonstrably signed, so verification is mandatory.
+    if not verify_author_sig:
+        raise SannaConstitutionError(
+            "Approval requires verifying the author signature: an approval binds "
+            "the exact author-signed revision. Provide author_public_key_path "
+            "(--author-public-key); verify_author_sig=False / --no-verify is refused."
         )
+    if not author_public_key_path:
+        raise SannaConstitutionError(
+            "Author public key required for signature verification. "
+            "Provide author_public_key_path (--author-public-key)."
+        )
+    from .crypto import verify_constitution_full
+    if not verify_constitution_full(constitution, str(author_public_key_path)):
+        raise SannaConstitutionError(
+            "Author signature verification failed. The constitution "
+            "may have been tampered with since signing."
+        )
+
+    # 2c. Only a v2 author signature authenticates the full revision.
+    gap = _exact_approval_signature_gap(constitution)
+    if gap is not None:
+        raise SannaConstitutionError(f"Cannot approve: {gap}.")
 
     # 3. Load approver key
     private_key = load_private_key(str(approver_private_key))
@@ -2066,8 +2271,10 @@ def approve_constitution(
             stacklevel=2,
         )
 
-    # 5. Compute content hash (excludes approval block)
-    content_hash = compute_content_hash(constitution)
+    # 5. Bind to the exact author-signed revision (domain-separated digest of
+    # all effective policy, provenance and the author signature block;
+    # excludes the approval block). Not the narrow protocol policy_hash.
+    content_hash = compute_approval_revision_hash(constitution)
 
     # 6. Determine previous_version_hash
     previous_version_hash = None
@@ -2104,6 +2311,15 @@ def approve_constitution(
     # including cli/api permissions and composition, carried over as-is)
     updated = replace(constitution, approval=approval_chain)
 
+    # 10b. Fail closed if the revision would not survive write-back: the
+    # record must still bind the exact revision once serialized and reparsed.
+    reparsed = parse_constitution(constitution_to_dict(updated))
+    if compute_approval_revision_hash(reparsed) != content_hash:
+        raise SannaConstitutionError(
+            "Approval aborted: the constitution revision does not round-trip "
+            "deterministically, so the approval could not bind it exactly."
+        )
+
     # 11. Write back
     save_constitution(updated, constitution_path)
 
@@ -2139,8 +2355,12 @@ def constitution_to_receipt_ref(constitution: Constitution) -> dict:
         ref["scheme"] = sig.scheme
 
     # v0.9.0: Always include constitution_approval in receipt binding.
-    # When approved, include full record. When not, mark as unapproved.
-    if constitution.approval is not None and constitution.approval.current is not None:
+    # Include the record only when it binds this exact author-signed
+    # revision. Stale/copied records (e.g. after a re-sign or authority
+    # change) and legacy core-policy-only records are reported as
+    # unapproved: they are not approval of the governing revision.
+    binding = classify_approval_binding(constitution)
+    if binding is not None and binding.binds_current_revision:
         rec = constitution.approval.current
         ref["constitution_approval"] = {
             "status": rec.status,

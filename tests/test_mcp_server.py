@@ -560,9 +560,12 @@ def unapproved_constitution(tmp_path):
 
 class TestCheckConstitutionApproval:
     def test_approved_constitution_returns_approved_true(self, approved_constitution):
-        """Tool returns approved=true for valid approved constitution."""
+        """Tool returns approved=true for a valid approved constitution when
+        both trusted keys verify."""
         result = json.loads(sanna_check_constitution_approval(
             constitution_path=approved_constitution["const_path"],
+            author_public_key_path=str(approved_constitution["author_pub"]),
+            approver_public_key_path=str(approved_constitution["approver_pub"]),
         ))
         assert result["approved"] is True
         assert result["approver_id"] == "bob@corp.com"
@@ -621,7 +624,7 @@ class TestCheckConstitutionApproval:
         result = json.loads(sanna_check_constitution_approval(
             constitution_path=approved_constitution["const_path"],
         ))
-        assert result["approved"] is True
+        assert result["approval_status"] == "approved"
         from datetime import datetime
         datetime.fromisoformat(result["approved_at"])
 
@@ -652,31 +655,40 @@ class TestCheckConstitutionApproval:
     # --- CRITICAL-2: Signature verification tests ---
 
     def test_no_keys_verified_is_null(self, approved_constitution):
-        """With no keys provided, verified fields are null."""
+        """With no keys provided, verified fields are null and the claimed
+        approval is inspection-only (approved=false with a reason)."""
         result = json.loads(sanna_check_constitution_approval(
             constitution_path=approved_constitution["const_path"],
         ))
-        assert result["approved"] is True
-        assert result["author_signature"]["verified"] is None
-        assert result["approval_signature"]["verified"] is None
+        assert result["approved"] is False
+        assert result["approval_status"] == "approved"
+        assert result["author_signature"] == {"present": True, "verified": None}
+        assert result["approval_signature"] == {"present": True, "verified": None}
+        assert "not verified" in result["reason"]
 
     def test_author_key_verifies_author_signature(self, approved_constitution):
-        """With author key, author signature is verified."""
+        """With only the author key, the author signature is verified but the
+        approval is not affirmed (approver signature unverified)."""
         result = json.loads(sanna_check_constitution_approval(
             constitution_path=approved_constitution["const_path"],
             author_public_key_path=str(approved_constitution["author_pub"]),
         ))
-        assert result["approved"] is True
+        assert result["approved"] is False
         assert result["author_signature"]["verified"] is True
+        assert result["approval_signature"]["verified"] is None
+        assert "approval signature" in result["reason"]
 
     def test_approver_key_verifies_approval_signature(self, approved_constitution):
-        """With approver key, approval signature is verified."""
+        """With only the approver key, the approval signature is verified but
+        the approval is not affirmed (author signature unverified)."""
         result = json.loads(sanna_check_constitution_approval(
             constitution_path=approved_constitution["const_path"],
             approver_public_key_path=str(approved_constitution["approver_pub"]),
         ))
-        assert result["approved"] is True
+        assert result["approved"] is False
         assert result["approval_signature"]["verified"] is True
+        assert result["author_signature"]["verified"] is None
+        assert "author signature" in result["reason"]
 
     def test_both_keys_full_verification(self, approved_constitution):
         """With both keys, full verification."""

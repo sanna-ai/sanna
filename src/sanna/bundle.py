@@ -174,21 +174,40 @@ def create_bundle(
         metadata["approved_at"] = current.get("approved_at")
         metadata["constitution_version"] = current.get("constitution_version")
         metadata["content_hash"] = current.get("content_hash")
+        metadata["approval_scope"], approval_sig_valid = _approval_state_for_file(
+            constitution_path, approver_public_key_path,
+        )
+        if approval_sig_valid is False:
+            raise ValueError(
+                "Approval signature does not verify with the supplied approver "
+                f"public key: {approver_public_key_path}. Supply the approver's "
+                "actual public key, or omit it to bundle the approval unverified."
+            )
     else:
         metadata["approval_status"] = "unapproved"
+        approval_sig_valid = None
 
-    # v0.9.0: Build governance_summary
+    # v0.9.0: Build governance_summary. Only an approval that binds this
+    # exact author-signed revision is summarised as an approval, and it is
+    # only "verified" after a real Ed25519 check with the supplied key.
+    from .constitution import APPROVAL_SCOPE_EXACT_REVISION
+    approval_scope = metadata.get("approval_scope")
+    binds_revision = approval_scope == APPROVAL_SCOPE_EXACT_REVISION
     governance_summary = {
         "constitution_author": prov.get("authored_by"),
     }
-    if metadata["approval_status"] == "approved":
+    if approval_scope is not None:
+        governance_summary["constitution_approval_scope"] = approval_scope
+    if metadata["approval_status"] == "approved" and binds_revision:
         approver = metadata.get("approver_id", "")
         role = metadata.get("approver_role", "")
         governance_summary["constitution_approved_by"] = f"{approver} ({role})" if role else approver
         governance_summary["constitution_version"] = metadata.get("constitution_version")
         governance_summary["approval_date"] = metadata.get("approved_at")
     governance_summary["constitution_approval_verified"] = (
-        metadata["approval_status"] == "approved" and approver_public_key_path is not None
+        metadata["approval_status"] == "approved"
+        and binds_revision
+        and approval_sig_valid is True
     )
 
     # v0.9.1: Identity verification in governance_summary
@@ -606,8 +625,10 @@ def verify_bundle(
 
         # ---- Step 7: Approval verification (v0.9.0) ----
         if constitution is not None:
+            _const_sig = constitution.provenance.signature
             approval_check = _verify_approval_in_bundle(
                 constitution, public_keys_dir,
+                known_key_ids=(receipt_key_id, _const_sig.key_id if _const_sig else None),
             )
             checks.append(approval_check)
 
@@ -680,17 +701,70 @@ def verify_bundle(
 # INTERNAL HELPERS
 # =============================================================================
 
-def _verify_approval_in_bundle(constitution, public_keys_dir: Path) -> BundleCheck:
+def _approval_signature_valid(record, public_key_path) -> bool:
+    """Real Ed25519 check of an approval record against one public key."""
+    from .constitution import _approval_record_to_signable_dict
+    from .crypto import verify_signature, load_public_key
+    from .hashing import canonical_json_bytes
+    if not record.approval_signature:
+        return False
+    try:
+        data = canonical_json_bytes(_approval_record_to_signable_dict(record))
+        return verify_signature(data, record.approval_signature, load_public_key(str(public_key_path)))
+    except (ValueError, TypeError, OSError):
+        return False
+
+
+def _approval_state_for_file(
+    constitution_path: Path,
+    approver_public_key_path: Optional[str | Path],
+) -> tuple[str, Optional[bool]]:
+    """(binding scope, approval signature validity) of the file's current record.
+
+    Signature validity is None when no approver key was supplied or the
+    record is not 'approved' (nothing to confirm), else the Ed25519 result.
+    Scope fails closed to ``APPROVAL_SCOPE_UNBOUND`` when the file cannot be
+    loaded/classified (e.g. integrity failure).
+    """
+    from .constitution import (
+        load_constitution, classify_approval_binding, APPROVAL_SCOPE_UNBOUND,
+        SannaConstitutionError,
+    )
+    try:
+        constitution = load_constitution(str(constitution_path))
+        binding = classify_approval_binding(constitution)
+    except (SannaConstitutionError, ValueError, TypeError, OSError):
+        return APPROVAL_SCOPE_UNBOUND, None
+    if binding is None:
+        return APPROVAL_SCOPE_UNBOUND, None
+    record = constitution.approval.current
+    sig_valid = None
+    if approver_public_key_path is not None and record.status == "approved":
+        sig_valid = _approval_signature_valid(record, approver_public_key_path)
+    return binding.scope, sig_valid
+
+def _verify_approval_in_bundle(
+    constitution, public_keys_dir: Path, known_key_ids=(),
+) -> BundleCheck:
     """Verify the constitution approval within a bundle.
 
     Checks:
-    1. If constitution has approval, content_hash matches.
-    2. If approver public key is in the bundle, verifies approval signature.
+    1. If constitution has approval, content_hash binds the exact
+       author-signed revision. A record that binds nothing fails; a legacy
+       core-policy-hash record passes only as limited-scope inspection and is
+       never reported as approval of this revision.
+    2. Verifies the approval signature with the bundled keys. Valid →
+       "signature verified"; no approver key bundled → passes with a
+       "not verified" warning; approver key(s) bundled (any key not in
+       ``known_key_ids``) but none verifies → fails.
 
     Returns a single BundleCheck.
     """
-    from .constitution import compute_content_hash, _approval_record_to_signable_dict
-    from .hashing import canonical_json_bytes
+    from .constitution import (
+        classify_approval_binding,
+        APPROVAL_BINDING_REVISION_V1,
+        APPROVAL_SCOPE_UNBOUND,
+    )
 
     approval = constitution.approval
     if approval is None or approval.current is None:
@@ -714,50 +788,66 @@ def _verify_approval_in_bundle(constitution, public_keys_dir: Path) -> BundleChe
             "Approval record claims 'approved' but approval_signature is missing/empty",
         )
 
-    # Verify content_hash
-    computed_hash = compute_content_hash(constitution)
-    if record.content_hash != computed_hash:
+    # Verify content_hash binds this exact author-signed revision
+    binding = classify_approval_binding(constitution, record)
+    if binding.scope == APPROVAL_SCOPE_UNBOUND:
         return BundleCheck(
             "Approval verification", False,
-            f"Content hash mismatch: approval has {record.content_hash[:16]}..., "
-            f"computed {computed_hash[:16]}... — content may have been tampered",
+            "Content hash mismatch: " + binding.describe(),
         )
 
-    # Try to verify approval signature with available public keys
+    # Try to verify approval signature with available public keys. Keys that
+    # are neither the receipt nor the constitution author key were supplied
+    # as approver keys: if any exist and none verifies, that is an invalid
+    # supplied-key verification (fail), distinct from a missing key (warn).
+    sig_verified = False
+    supplied_approver_keys = 0
     if public_keys_dir.exists():
-        from .crypto import verify_signature, load_public_key
-        signable = _approval_record_to_signable_dict(record)
-        data = canonical_json_bytes(signable)
-
-        pub_key_files = list(public_keys_dir.glob("*.pub"))
-        sig_verified = False
-        for pkf in pub_key_files:
+        from .crypto import load_public_key, compute_key_id
+        known = {k for k in known_key_ids if k}
+        for pkf in public_keys_dir.glob("*.pub"):
             try:
-                pub_key = load_public_key(str(pkf))
-                if verify_signature(data, record.approval_signature, pub_key):
-                    sig_verified = True
-                    break
+                kid = compute_key_id(load_public_key(str(pkf)))
             except (ValueError, TypeError, OSError):
-                continue
+                kid = None
+            if kid is None or kid not in known:
+                supplied_approver_keys += 1
+            if _approval_signature_valid(record, pkf):
+                sig_verified = True
+                break
 
-        if sig_verified:
-            approver = record.approver_id
-            role = record.approver_role
-            return BundleCheck(
-                "Approval verification", True,
-                f"Approved by {approver} ({role}), content hash valid, signature verified",
-            )
-        else:
-            return BundleCheck(
-                "Approval verification", True,
-                f"Approved by {record.approver_id}, content hash valid. "
-                f"WARNING: Approval signature present but no approver public key in bundle "
-                f"— signature not verified. Include approver key for full verification.",
-            )
+    if not sig_verified and supplied_approver_keys:
+        return BundleCheck(
+            "Approval verification", False,
+            f"Approval signature does not verify with the supplied approver "
+            f"public key(s) ({supplied_approver_keys} in bundle) — invalid approval "
+            f"signature or wrong approver key",
+        )
+
+    if binding.is_legacy:
+        sig_note = (
+            "legacy record signature valid"
+            if sig_verified
+            else "legacy record signature not verified (no matching key in bundle)"
+        )
+        return BundleCheck(
+            "Approval verification", True,
+            f"WARNING: {binding.describe()}. Record by {record.approver_id} is "
+            f"not an approval of this exact revision ({sig_note}).",
+        )
+
+    if sig_verified:
+        approver = record.approver_id
+        role = record.approver_role
+        return BundleCheck(
+            "Approval verification", True,
+            f"Approved by {approver} ({role}), content hash binds exact revision "
+            f"({APPROVAL_BINDING_REVISION_V1}), signature verified",
+        )
 
     return BundleCheck(
         "Approval verification", True,
-        f"Approved by {record.approver_id}, content hash valid. "
+        f"Approved by {record.approver_id}, content hash binds exact revision. "
         f"WARNING: Approval signature present but no approver public key in bundle "
         f"— signature not verified. Include approver key for full verification.",
     )

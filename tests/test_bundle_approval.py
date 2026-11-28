@@ -53,7 +53,7 @@ def approved_bundle_setup(tmp_path):
     signed = sign_constitution(const, private_key_path=str(author_priv))
     const_path = tmp_path / "approved.yaml"
     save_constitution(signed, const_path)
-    approve_constitution(const_path, approver_priv, "jane@co.com", "VP Risk", "1.0", verify_author_sig=False)
+    approve_constitution(const_path, approver_priv, "jane@co.com", "VP Risk", "1.0", author_public_key_path=str(author_pub))
 
     # Generate receipt
     @sanna_observe(require_constitution_sig=False, constitution_path=str(const_path), private_key_path=str(author_priv))

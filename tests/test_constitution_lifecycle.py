@@ -27,6 +27,7 @@ import pytest
 from sanna.constitution import (
     _approval_record_to_signable_dict,
     approve_constitution,
+    compute_approval_revision_hash,
     compute_content_hash,
     Boundary,
     HaltCondition,
@@ -664,6 +665,20 @@ class TestPolicyPreservation:
         assert signed_back.provenance.signature.scheme == "constitution_sig_v2"
         assert verify_constitution_full(signed_back, str(author_pub)) is True
 
+        # A v1 author signature does not authenticate the full revision, so
+        # it cannot be approved exactly; the file stays a valid v1 document.
+        if signing_version == 1:
+            from sanna.constitution import SannaConstitutionError
+            with pytest.raises(SannaConstitutionError, match="re-sign"):
+                approve_constitution(
+                    path, approver_priv, "jane@co.com", "VP Risk", "1",
+                    author_public_key_path=str(author_pub),
+                )
+            unchanged = load_constitution(path, validate=True)
+            assert unchanged.approval is None
+            assert verify_constitution_full(unchanged, str(author_pub)) is True
+            return
+
         # Approve (verifying the author signature) with a distinct approver key.
         approve_constitution(
             path, approver_priv, "jane@co.com", "VP Risk", "1",
@@ -681,8 +696,12 @@ class TestPolicyPreservation:
 
         record = approved_back.approval.current
         assert approved_back.approval.is_approved
-        assert record.content_hash == compute_content_hash(approved_back)
-        assert record.content_hash == compute_constitution_hash(authored)
+        assert record.content_hash == compute_approval_revision_hash(approved_back)
+        # Approval binds the exact author-signed revision, not the narrow
+        # protocol policy_hash (which itself is unchanged by approval).
+        assert record.content_hash != compute_constitution_hash(authored)
+        assert compute_content_hash(approved_back) == compute_constitution_hash(authored)
+        assert approved_back.policy_hash == compute_constitution_hash(authored)
         assert _approval_signature_valid(record, approver_pub) is True
         assert _approval_signature_valid(record, author_pub) is False
         assert _approval_signature_valid(

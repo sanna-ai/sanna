@@ -846,7 +846,7 @@ def verify_constitution_chain(
     """
     errors = []
 
-    from .constitution import load_constitution, compute_constitution_hash, compute_content_hash, SannaConstitutionError
+    from .constitution import load_constitution, compute_constitution_hash, SannaConstitutionError
 
     try:
         constitution = load_constitution(constitution_path)
@@ -945,13 +945,20 @@ def _verify_approval_chain(
     """Verify the constitution approval chain.
 
     Checks:
-    1. If constitution has approval, content_hash matches recomputed value.
+    1. If constitution has approval, content_hash binds the exact
+       author-signed revision (error if it binds nothing; warning with
+       limited scope if it is a legacy core-policy-hash record).
     2. If approver public key provided, verify approval Ed25519 signature.
     3. Receipt's constitution_approval matches constitution's approval.
 
     Returns (errors, warnings) tuple.
     """
-    from .constitution import compute_content_hash, _approval_record_to_signable_dict
+    from .constitution import (
+        classify_approval_binding,
+        _approval_record_to_signable_dict,
+        APPROVAL_SCOPE_LEGACY_CORE_POLICY,
+        APPROVAL_SCOPE_UNBOUND,
+    )
     from .hashing import canonical_json_bytes
 
     errors = []
@@ -963,13 +970,16 @@ def _verify_approval_chain(
     if approval is not None and approval.current is not None:
         record = approval.current
 
-        # 1. Verify content_hash matches
-        computed_hash = compute_content_hash(constitution)
-        if record.content_hash != computed_hash:
+        # 1. Verify content_hash binds the exact author-signed revision.
+        # Legacy records (content_hash == core policy_hash) are reported
+        # with their limited scope; they never count as current approval.
+        binding = classify_approval_binding(constitution, record)
+        if binding.scope == APPROVAL_SCOPE_UNBOUND:
             errors.append(
-                f"Approval content_hash mismatch: recorded {record.content_hash[:16]}..., "
-                f"computed {computed_hash[:16]}... — constitution content may have been tampered"
+                "Approval content_hash mismatch: " + binding.describe()
             )
+        elif binding.scope == APPROVAL_SCOPE_LEGACY_CORE_POLICY:
+            warnings.append(binding.describe())
 
         # 2. Verify approval status — pending/revoked are warnings, not errors
         if record.status not in ("approved", "pending", "revoked"):
@@ -1004,8 +1014,14 @@ def _verify_approval_chain(
                 "— signature not verified"
             )
 
-        # 4. Cross-check receipt's constitution_approval if present
-        if receipt_approval:
+        # 4. Cross-check receipt's constitution_approval if present.
+        # The SDK reports records that do not bind the current revision as
+        # "unapproved"; that is consistent (the binding problem is reported
+        # above), not a hidden approval.
+        if receipt_approval and not (
+            receipt_approval.get("status") == "unapproved"
+            and not binding.binds_current_revision
+        ):
             if receipt_approval.get("content_hash") != record.content_hash:
                 errors.append(
                     "Receipt constitution_approval.content_hash does not match "
