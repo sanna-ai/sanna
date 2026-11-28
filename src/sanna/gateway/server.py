@@ -3854,6 +3854,7 @@ class SannaGateway:
                             invariants_scope="full",
                             escalation_id=escalation_id,
                             escalation_receipt_id=entry.escalation_receipt_id,
+                            escalation_receipt_fingerprint=entry.escalation_receipt_fingerprint,
                             escalation_resolution="denied_by_reasoning",
                             server_name=entry.server_name,
                             reasoning_evaluation=reasoning_evaluation,
