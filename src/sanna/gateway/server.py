@@ -1892,6 +1892,59 @@ class SannaGateway:
         # 3. No override — fall through to constitution evaluation
         return None
 
+    def _resolve_authority_decision(
+        self,
+        original_name: str,
+        arguments: dict[str, Any],
+        ds_state: _DownstreamState | None,
+    ) -> Any:
+        """Return the pre-reasoning authority decision for a tool call.
+
+        Operator policy (per-tool override or restrictive default_policy)
+        wins when present; otherwise the loaded constitution's authority
+        boundaries are evaluated.  ``ds_state`` may be ``None`` when the
+        downstream is no longer configured, in which case only the
+        constitution is consulted.
+        """
+        from sanna.enforcement import evaluate_authority, AuthorityDecision
+
+        policy_override = (
+            self._resolve_policy(original_name, ds_state)
+            if ds_state is not None else None
+        )
+        if policy_override is not None:
+            if policy_override == "cannot_execute":
+                return AuthorityDecision(
+                    decision="halt",
+                    reason=f"Policy override: {original_name} is cannot_execute",
+                    boundary_type="cannot_execute",
+                )
+            if policy_override == "must_escalate":
+                return AuthorityDecision(
+                    decision="escalate",
+                    reason=(
+                        f"Policy override: {original_name} "
+                        f"requires escalation"
+                    ),
+                    boundary_type="must_escalate",
+                )
+            return AuthorityDecision(
+                decision="allow",
+                reason=f"Policy override: {original_name} is can_execute",
+                boundary_type="can_execute",
+            )
+        return evaluate_authority(
+            original_name, arguments, self._constitution,
+        )
+
+    @staticmethod
+    def _is_terminal_denial(decision: Any) -> bool:
+        """True when *decision* is a terminal cannot_execute halt."""
+        return (
+            decision.decision == "halt"
+            and decision.boundary_type == "cannot_execute"
+        )
+
     # -- crash recovery & circuit breaker (Block F) --------------------------
 
     async def _after_downstream_call(
@@ -2505,7 +2558,7 @@ class SannaGateway:
         is_probe: bool = False,
     ) -> types.CallToolResult:
         """Run enforcement pipeline: evaluate, enforce, receipt."""
-        from sanna.enforcement import evaluate_authority, AuthorityDecision
+        from sanna.enforcement import AuthorityDecision
         from sanna.receipt import HaltEvent
         from sanna.middleware import (
             generate_constitution_receipt,
@@ -2515,33 +2568,13 @@ class SannaGateway:
         server_name = ds_state.spec.name
 
         # 1. Resolve policy for this downstream
-        policy_override = self._resolve_policy(original_name, ds_state)
-        if policy_override is not None:
-            if policy_override == "cannot_execute":
-                decision = AuthorityDecision(
-                    decision="halt",
-                    reason=f"Policy override: {original_name} is cannot_execute",
-                    boundary_type="cannot_execute",
-                )
-            elif policy_override == "must_escalate":
-                decision = AuthorityDecision(
-                    decision="escalate",
-                    reason=(
-                        f"Policy override: {original_name} "
-                        f"requires escalation"
-                    ),
-                    boundary_type="must_escalate",
-                )
-            else:
-                decision = AuthorityDecision(
-                    decision="allow",
-                    reason=f"Policy override: {original_name} is can_execute",
-                    boundary_type="can_execute",
-                )
-        else:
-            decision = evaluate_authority(
-                original_name, arguments, self._constitution,
-            )
+        decision = self._resolve_authority_decision(
+            original_name, arguments, ds_state,
+        )
+
+        # A cannot_execute halt (constitution or operator override) is
+        # terminal: reasoning may run and be recorded, but never replaces it.
+        terminal = self._is_terminal_denial(decision)
 
         # 2. Build authority_decisions record
         authority_decisions = [{
@@ -2588,7 +2621,12 @@ class SannaGateway:
                     )
 
             # Handle reasoning failure according to constitution config
-            if reasoning_evaluation and not reasoning_evaluation.passed:
+            # (never for terminal denials).
+            if (
+                reasoning_evaluation
+                and not reasoning_evaluation.passed
+                and not terminal
+            ):
                 if reasoning_config:
                     fr = reasoning_evaluation.failure_reason
 
@@ -3048,6 +3086,19 @@ class SannaGateway:
                 isError=True,
             )
 
+        # Terminal denial: after all credential/reason validation and before
+        # any state change or execution, re-resolve authority against the
+        # current constitution and operator policy.  A pending entry whose
+        # action is now cannot_execute must never execute.
+        if self._constitution is not None:
+            current = self._resolve_authority_decision(
+                entry.original_name,
+                entry.arguments,
+                self._downstream_states.get(entry.server_name),
+            )
+            if self._is_terminal_denial(current):
+                return await self._deny_terminal_escalation(entry, current)
+
         # Store override reason/detail on entry for receipt
         entry.override_reason = override_reason
         entry.override_detail = override_detail
@@ -3222,6 +3273,59 @@ class SannaGateway:
         await self._persist_receipt_async(receipt)
 
         return tool_result
+
+    async def _deny_terminal_escalation(
+        self, entry: PendingEscalation, decision: Any,
+    ) -> types.CallToolResult:
+        """Resolve a pending escalation whose action is cannot_execute.
+
+        Removes the entry (it can never become executable), emits a halt
+        receipt chained to the escalation receipt, and returns an error
+        result.  The downstream is never called.
+        """
+        from sanna.receipt import HaltEvent
+
+        await self._escalation_store.remove_async(entry.escalation_id)
+
+        result_text = f"Action denied by policy: {decision.reason}"
+        logger.warning(
+            "DENY approval of %s for %s: %s",
+            entry.escalation_id, entry.original_name, decision.reason,
+        )
+        enforcement_obj = HaltEvent(
+            halted=True,
+            reason=decision.reason,
+            failed_checks=[],
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            enforcement_mode="halt",
+        )
+        receipt = self._generate_receipt(
+            prefixed_name=entry.prefixed_name,
+            original_name=entry.original_name,
+            arguments=entry.arguments,
+            result_text=result_text,
+            decision=decision,
+            authority_decisions=[{
+                "action": entry.original_name,
+                "decision": decision.decision,
+                "reason": decision.reason,
+                "boundary_type": decision.boundary_type,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }],
+            invariants_scope="full",
+            enforcement=enforcement_obj,
+            escalation_id=entry.escalation_id,
+            escalation_receipt_id=entry.escalation_receipt_id or None,
+            escalation_resolution="denied_by_policy",
+            server_name=entry.server_name,
+        )
+        self._last_receipt = receipt
+        await self._persist_receipt_async(receipt)
+
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=result_text)],
+            isError=True,
+        )
 
     async def _handle_deny(
         self, arguments: dict[str, Any],
