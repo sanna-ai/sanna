@@ -392,6 +392,64 @@ def _receipt_signature_status(receipt: dict, public_key_path: str | None) -> tup
     return present, verified
 
 
+def _apply_signature_policy(
+    result: VerificationResult,
+    receipt: dict,
+    public_key_path: str | None,
+    strict: bool,
+) -> tuple[VerificationResult, bool, bool]:
+    """Apply the CLI signature / ``--strict`` policy to one receipt's result.
+
+    Shared by single-receipt and ``--receipt-set`` modes so every set member
+    gets exactly the single-receipt treatment. Returns
+    ``(result, signature_present, signature_verified)``.
+    """
+    has_signature, sig_verified = _receipt_signature_status(receipt, public_key_path)
+
+    if strict:
+        if not has_signature:
+            result = replace(
+                result, valid=False, exit_code=5,
+                errors=result.errors + ["--strict: Receipt is unsigned. Provide a signed receipt."],
+            )
+        elif not public_key_path:
+            result = replace(
+                result, valid=False, exit_code=5,
+                errors=result.errors + ["--strict: Receipt is signed but no --public-key provided."],
+            )
+        elif not sig_verified:
+            # Signed and a key was supplied, but the Ed25519 check did not
+            # succeed (wrong key, tampered content, or verification skipped
+            # by an earlier failure). Keep any more specific failure code.
+            result = replace(
+                result, valid=False, exit_code=result.exit_code or 5,
+                errors=result.errors + [
+                    "--strict: Receipt signature did not verify against the provided --public-key."
+                ],
+            )
+    elif has_signature and not public_key_path:
+        result = replace(
+            result,
+            warnings=result.warnings + ["Receipt is signed but no --public-key provided. Signature UNVERIFIED."],
+        )
+    return result, has_signature, sig_verified
+
+
+def _verify_json_payload(
+    result: VerificationResult,
+    receipt: dict,
+    signature_present: bool,
+    signature_verified: bool,
+    strict: bool,
+) -> dict:
+    """``--format json`` object for one receipt (with signature status)."""
+    parsed = safe_json_loads(format_verify_json(result, receipt))
+    parsed["signature_present"] = signature_present
+    parsed["signature_verified"] = signature_verified
+    parsed["strict_mode"] = strict
+    return parsed
+
+
 def main_verify():
     """Entry point for sanna-verify command."""
     # Dispatch to aarm subcommand when invoked as `sanna-verify aarm ...`
@@ -414,7 +472,8 @@ def main_verify():
     parser.add_argument("--strict", action="store_true",
                        help="Require receipt signature verification (fail if unsigned or no key)")
     parser.add_argument("--receipt-set", metavar="PATTERN",
-                       help="Directory or glob pattern of receipt JSON files; invokes verify_receipt_set() for cross-receipt checks (SAN-358)")
+                       help="Directory or glob pattern of receipt JSON files; invokes verify_receipt_set() for cross-receipt checks (SAN-358). "
+                            "--public-key, --strict and the constitution options apply to every member")
     parser.add_argument("--json-detailed", action="store_true",
                        help="Emit per-check machine-actionable JSON verdict (SAN-358 customer-equipping)")
     parser.add_argument("--version", action="version", version=f"sanna-verify {VERIFIER_VERSION}")
@@ -425,6 +484,12 @@ def main_verify():
     # --receipt-set mode: cross-receipt verification (SAN-358)
     # ------------------------------------------------------------------
     if args.receipt_set:
+        if args.receipt:
+            print(
+                "Error: Provide either a receipt file path or --receipt-set, not both",
+                file=sys.stderr,
+            )
+            return 5
         return _main_verify_receipt_set(args)
 
     # ------------------------------------------------------------------
@@ -462,47 +527,18 @@ def main_verify():
     )
 
     # Signature awareness (HIGH-05)
-    has_signature, sig_verified = _receipt_signature_status(receipt, args.public_key)
-
-    if args.strict:
-        if not has_signature:
-            result = replace(
-                result, valid=False, exit_code=5,
-                errors=result.errors + ["--strict: Receipt is unsigned. Provide a signed receipt."],
-            )
-        elif not args.public_key:
-            result = replace(
-                result, valid=False, exit_code=5,
-                errors=result.errors + ["--strict: Receipt is signed but no --public-key provided."],
-            )
-        elif not sig_verified:
-            # Signed and a key was supplied, but the Ed25519 check did not
-            # succeed (wrong key, tampered content, or verification skipped
-            # by an earlier failure). Keep any more specific failure code.
-            result = replace(
-                result, valid=False, exit_code=result.exit_code or 5,
-                errors=result.errors + [
-                    "--strict: Receipt signature did not verify against the provided --public-key."
-                ],
-            )
-    elif has_signature and not args.public_key:
-        result = replace(
-            result,
-            warnings=result.warnings + ["Receipt is signed but no --public-key provided. Signature UNVERIFIED."],
-        )
+    result, has_signature, sig_verified = _apply_signature_policy(
+        result, receipt, args.public_key, args.strict,
+    )
 
     # Output
     if getattr(args, "json_detailed", False):
         _print_json_detailed(result, receipt)
     elif args.format == "json":
-        output = format_verify_json(result, receipt)
-        # Add signature status to JSON output
-        import json as _json
-        parsed = safe_json_loads(output)
-        parsed["signature_present"] = has_signature
-        parsed["signature_verified"] = sig_verified
-        parsed["strict_mode"] = args.strict
-        print(_json.dumps(parsed, indent=2))
+        print(json.dumps(
+            _verify_json_payload(result, receipt, has_signature, sig_verified, args.strict),
+            indent=2,
+        ))
     else:
         print(format_verify_summary(result, receipt, signature_status={
             "present": has_signature,
@@ -541,8 +577,14 @@ def _print_json_detailed(result: VerificationResult, receipt: dict) -> None:
 
 
 def _main_verify_receipt_set(args) -> int:
-    """Handle --receipt-set mode: cross-receipt verification (SAN-358)."""
-    import json as _json
+    """Handle --receipt-set mode: cross-receipt verification (SAN-358).
+
+    Every member is verified with the same options as single-receipt mode
+    (``--public-key``, ``--constitution``, ``--constitution-public-key``,
+    ``--approver-public-key``) and then gets the same signature / ``--strict``
+    policy. One trusted ``--public-key`` applies to all members; keys are not
+    resolved per receipt. The exit code is the worst member exit code.
+    """
     import glob as _glob_mod
 
     pattern = args.receipt_set
@@ -571,24 +613,76 @@ def _main_verify_receipt_set(args) -> int:
         print(f"Error: Schema not found: {e}", file=sys.stderr)
         return 5
 
-    results = verify_receipt_set(receipts, schema=schema)
+    # Results are keyed by receipt_id; a repeated id would hide a member's
+    # outcome behind another's, so per-member reporting would be ambiguous.
+    seen_ids: set = set()
+    duplicate_ids = []
+    for r in receipts:
+        rid = r.get("receipt_id", "")
+        if rid in seen_ids and rid not in duplicate_ids:
+            duplicate_ids.append(rid)
+        seen_ids.add(rid)
+    if duplicate_ids:
+        print(
+            "Error: Receipt set contains duplicate receipt_id values "
+            f"({', '.join(repr(d) for d in duplicate_ids)}); per-receipt results "
+            "cannot be reported unambiguously",
+            file=sys.stderr,
+        )
+        return 5
+
+    try:
+        results = verify_receipt_set(
+            receipts, schema=schema,
+            public_key_path=args.public_key,
+            constitution_path=args.constitution,
+            constitution_public_key_path=args.constitution_public_key,
+            approver_public_key_path=args.approver_public_key,
+        )
+    except (OSError, ValueError) as e:
+        print(f"Error: Receipt set verification failed: {e}", file=sys.stderr)
+        return 5
 
     worst_exit = 0
-    for receipt_id, result in results.items():
-        if getattr(args, "json_detailed", False):
-            receipt = next(
-                (r for r in receipts if r.get("receipt_id") == receipt_id), {}
-            )
+    members = []
+    for receipt in receipts:
+        receipt_id = receipt.get("receipt_id", "")
+        result, has_signature, sig_verified = _apply_signature_policy(
+            results[receipt_id], receipt, args.public_key, args.strict,
+        )
+        members.append((receipt_id, receipt, result, has_signature, sig_verified))
+        if result.exit_code > worst_exit:
+            worst_exit = result.exit_code
+
+    valid_count = sum(1 for m in members if m[2].valid)
+
+    if getattr(args, "json_detailed", False):
+        for _rid, receipt, result, _p, _v in members:
             _print_json_detailed(result, receipt)
-        else:
+    elif args.format == "json":
+        print(json.dumps({
+            "valid": worst_exit == 0,
+            "exit_code": worst_exit,
+            "receipt_count": len(members),
+            "valid_count": valid_count,
+            "strict_mode": args.strict,
+            "receipts": [
+                _verify_json_payload(result, receipt, present, verified, args.strict)
+                for _rid, receipt, result, present, verified in members
+            ],
+        }, indent=2))
+    else:
+        for receipt_id, _r, result, _p, _v in members:
             overall = "PASS" if result.valid else "FAIL"
             print(f"{receipt_id}: {overall}")
             for err in result.errors:
                 print(f"  ERROR: {err}")
             for warn in result.warnings:
                 print(f"  WARN:  {warn}")
-        if result.exit_code > worst_exit:
-            worst_exit = result.exit_code
+        print(
+            f"Receipt set: {'PASS' if worst_exit == 0 else 'FAIL'} "
+            f"({valid_count}/{len(members)} receipt(s) valid)"
+        )
 
     return worst_exit
 

@@ -1724,6 +1724,12 @@ def verify_receipt_set(
     receipts: list[dict],
     schema: dict | None = None,
     public_key: object | None = None,
+    *,
+    public_key_path: str | None = None,
+    public_key_pem: bytes | str | None = None,
+    constitution_path: str | None = None,
+    constitution_public_key_path: str | None = None,
+    approver_public_key_path: str | None = None,
 ) -> dict[str, "VerificationResult"]:
     """Verify a set of receipts with cross-receipt checks (SAN-358).
 
@@ -1734,13 +1740,34 @@ def verify_receipt_set(
     Args:
         receipts: List of receipt dicts.
         schema: JSON schema dict (optional; loaded from default path if None).
-        public_key: Unused placeholder for signature verification (optional).
+        public_key: Reserved; never used for verification. Passing anything
+            other than ``None`` raises ``ValueError`` so a caller cannot
+            believe signatures were checked when they were not. Use
+            ``public_key_path`` or ``public_key_pem``.
+        public_key_path: Trusted Ed25519 public key PEM file. Every member is
+            verified against this one key exactly as :func:`verify_receipt`
+            does for a single receipt (an unsigned member, or one whose
+            signature does not verify, is invalid). Mutually exclusive with
+            ``public_key_pem``. Per-member key resolution is not performed.
+        public_key_pem: Trusted Ed25519 public key in PEM form; same
+            semantics as ``public_key_path``.
+        constitution_path, constitution_public_key_path,
+        approver_public_key_path: Passed unchanged to
+            :func:`verify_receipt` for every member (single-receipt semantics).
 
     Returns:
         Mapping from receipt_id to VerificationResult. Each result includes
         any cross-receipt checks merged into its checks list.
     """
     from .verify_manifest import verify_invocation_anomaly_receipt
+
+    if public_key is not None:
+        raise ValueError(
+            "verify_receipt_set(public_key=...) is not supported; pass "
+            "public_key_path= or public_key_pem= to verify member signatures"
+        )
+    if public_key_path is not None and public_key_pem is not None:
+        raise ValueError("Cannot specify both public_key_path and public_key_pem")
 
     if schema is None:
         schema = load_schema()
@@ -1753,7 +1780,14 @@ def verify_receipt_set(
 
     for receipt in receipts:
         receipt_id = receipt.get("receipt_id", "")
-        result = verify_receipt(receipt, schema)
+        result = verify_receipt(
+            receipt, schema,
+            public_key_path=public_key_path,
+            public_key_pem=public_key_pem,
+            constitution_path=constitution_path,
+            constitution_public_key_path=constitution_public_key_path,
+            approver_public_key_path=approver_public_key_path,
+        )
 
         event_type = receipt.get("event_type")
         if event_type in _ANOMALY_TYPES:

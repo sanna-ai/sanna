@@ -206,3 +206,110 @@ def test_published_legacy_cv9_receipt_reported_as_signed(capsys):
     assert rc == 5
     assert STRICT_NO_KEY in out["errors"]
     assert STRICT_UNSIGNED not in out["errors"]
+
+
+# ---------------------------------------------------------------------------
+# --receipt-set: every member gets the single-receipt key / --strict policy
+# ---------------------------------------------------------------------------
+
+def _write_set(tmp_path, receipts):
+    set_dir = tmp_path / "receipt-set"
+    set_dir.mkdir()
+    for i, receipt in enumerate(receipts):
+        (set_dir / f"r{i}.json").write_text(json.dumps(receipt))
+    return set_dir
+
+
+def _verify_set(capsys, set_dir, *argv):
+    """Run ``--receipt-set`` in JSON and summary formats; return (rc, json, summary)."""
+    capsys.readouterr()
+    with patch("sys.argv", ["sanna-verify", "--receipt-set", str(set_dir), *argv, "--format", "json"]):
+        rc = main_verify()
+    out = json.loads(capsys.readouterr().out)
+    assert out["exit_code"] == rc
+    assert out["valid"] is (rc == 0)
+    with patch("sys.argv", ["sanna-verify", "--receipt-set", str(set_dir), *argv]):
+        assert main_verify() == rc
+    return rc, out, capsys.readouterr().out
+
+
+def _members(out):
+    return {m["receipt_id"]: m for m in out["receipts"]}
+
+
+def test_receipt_set_signed_with_trusted_key_strict(tmp_path, capsys, keys):
+    receipts = [_receipt(keys), _receipt(keys)]
+    set_dir = _write_set(tmp_path, receipts)
+
+    rc, out, text = _verify_set(capsys, set_dir, "--public-key", keys["signer"][1], "--strict")
+
+    assert rc == 0, out
+    assert out["receipt_count"] == 2
+    assert out["valid_count"] == 2
+    assert out["strict_mode"] is True
+    for member in out["receipts"]:
+        assert member["valid"] is True
+        assert member["signature_present"] is True
+        assert member["signature_verified"] is True
+        assert member["errors"] == []
+    assert "Receipt set: PASS (2/2 receipt(s) valid)" in text
+
+
+def test_receipt_set_mixed_signed_unsigned(tmp_path, capsys, keys):
+    signed, unsigned = _receipt(keys), _receipt(keys, "unsigned")
+    set_dir = _write_set(tmp_path, [signed, unsigned])
+
+    # Ordinary non-strict, no key: unchanged behaviour plus the no-key warning.
+    rc, out, _ = _verify_set(capsys, set_dir)
+    members = _members(out)
+    assert rc == 0, out
+    assert members[signed["receipt_id"]]["signature_present"] is True
+    assert members[signed["receipt_id"]]["signature_verified"] is False
+    assert NO_KEY_WARNING in members[signed["receipt_id"]]["warnings"]
+    assert members[unsigned["receipt_id"]]["signature_present"] is False
+
+    # --strict with the trusted key: the unsigned member fails, the signed passes.
+    rc, out, text = _verify_set(capsys, set_dir, "--public-key", keys["signer"][1], "--strict")
+    members = _members(out)
+    assert rc == 5
+    assert out["valid_count"] == 1
+    assert members[signed["receipt_id"]]["valid"] is True
+    assert members[signed["receipt_id"]]["signature_verified"] is True
+    assert members[unsigned["receipt_id"]]["valid"] is False
+    assert STRICT_UNSIGNED in members[unsigned["receipt_id"]]["errors"]
+    assert "Receipt set: FAIL (1/2 receipt(s) valid)" in text
+
+    # --strict without a key: the signed member reports the missing key.
+    rc, out, _ = _verify_set(capsys, set_dir, "--strict")
+    members = _members(out)
+    assert rc == 5
+    assert STRICT_NO_KEY in members[signed["receipt_id"]]["errors"]
+    assert STRICT_UNSIGNED in members[unsigned["receipt_id"]]["errors"]
+
+
+def test_receipt_set_rejects_positional_receipt(tmp_path, capsys, keys):
+    receipt = _receipt(keys)
+    set_dir = _write_set(tmp_path, [receipt])
+    with patch("sys.argv", ["sanna-verify", str(set_dir / "r0.json"), "--receipt-set", str(set_dir)]):
+        assert main_verify() == 5
+    assert "not both" in capsys.readouterr().err
+
+
+def test_verify_receipt_set_api_trusted_key(keys):
+    from sanna.verify import load_schema, verify_receipt_set
+
+    signed, unsigned = _receipt(keys), _receipt(keys, "unsigned")
+    results = verify_receipt_set(
+        [signed, unsigned], schema=load_schema(), public_key_path=keys["signer"][1],
+    )
+    assert results[signed["receipt_id"]].valid is True
+    assert results[unsigned["receipt_id"]].valid is False
+    assert _has(results[unsigned["receipt_id"]].errors, NO_SIG_WITH_KEY)
+
+    # Without a key the ordinary behaviour is unchanged.
+    results = verify_receipt_set([signed, unsigned], schema=load_schema())
+    assert all(r.valid for r in results.values())
+
+    # The reserved placeholder is rejected rather than silently ignored.
+    with pytest.raises(ValueError, match="public_key_path"):
+        verify_receipt_set([signed], schema=load_schema(), public_key=keys["signer"][1])
