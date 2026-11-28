@@ -730,3 +730,37 @@ def test_stored_policy_hash_reference_unchanged():
     ref = subprocess_interceptor._build_cli_constitution_ref(hashed)
     assert ref == constitution_to_receipt_ref(hashed)
     assert "signature_verified" not in ref
+
+
+# Unsigned policy that loads (identity allows extra keys) but whose core hash
+# cannot be computed: canonical hashing rejects the non-integral float.
+_FRACTIONAL_IDENTITY_YAML = _YAML.replace(
+    "  domain: testing\n", "  domain: testing\n  review_weight: 0.5\n", 1)
+
+
+@pytest.mark.parametrize("mode", ["enforce", "audit"])
+def test_no_policy_reference_stores_no_session_manifest(tmp_path, mode):
+    """Without a usable constitution_ref no session_manifest is stored: enforce
+    refuses to start and restores originals; audit continues unlinked."""
+    path = tmp_path / "fractional.yaml"
+    path.write_text(_FRACTIONAL_IDENTITY_YAML.format(
+        commands=_PREVIEW_APPLY_COMMANDS, mode="strict", visibility="visible"))
+    sink = CaptureSink()
+    run_before = subprocess.run
+
+    def start():
+        patch_subprocess(constitution_path=str(path), sink=sink,
+                         agent_id="test-agent", mode=mode)
+
+    if mode == "enforce":
+        with pytest.raises(RuntimeError, match=r"refusing to start.*0\.5"):
+            start()
+        assert subprocess.run is run_before
+        assert subprocess_interceptor._patched is False
+        assert not subprocess_interceptor._state
+    else:
+        start()
+        subprocess.run(["echo", "--apply", ARG_TOKEN], stdout=subprocess.DEVNULL)
+        assert len(sink.of("cli_invocation_halted")) == 1
+        assert not sink.of("cli_invocation_anomaly")
+    assert not sink.of("session_manifest")

@@ -206,14 +206,17 @@ def patch_subprocess(
     # One reference for the session: manifest, anomaly and ordinary receipts
     # all name the same loaded policy.
     constitution_ref = None
+    constitution_ref_error = None
     try:
         constitution_ref = _build_cli_constitution_ref(constitution)
-    except Exception:
+    except Exception as exc:
+        constitution_ref_error = exc
         logger.debug("Could not build constitution_ref", exc_info=True)
 
     _state.update({
         "constitution": constitution,
         "constitution_ref": constitution_ref,
+        "constitution_ref_error": constitution_ref_error,
         "constitution_path": constitution_path,
         "sink": sink,
         "agent_id": agent_id,
@@ -2006,6 +2009,18 @@ def _emit_cli_session_manifest() -> None:
     # and acknowledged by the sink.
     _state["manifest_full_fingerprint"] = None
 
+    # The manifest must name the loaded policy: without a usable session
+    # reference nothing is created or stored, and startup-mode handling in
+    # patch_subprocess decides (enforce refuses; audit/passthrough continue).
+    constitution_ref = _session_constitution_ref()
+    policy_hash = constitution_ref.get("policy_hash") if isinstance(constitution_ref, dict) else None
+    if not (isinstance(policy_hash, str) and policy_hash):
+        cause = _state.get("constitution_ref_error")
+        raise RuntimeError(
+            "no usable constitution_ref (policy_hash) for session_manifest"
+            + (f": {cause}" if cause is not None else "")
+        ) from cause
+
     # SAN-487: source enforcement state directly from constitution. Do NOT read
     # from manifest_ext -- that's subject to content_mode redaction. These are
     # the raw selectors of suppressed rules, keyed by rule position, from the
@@ -2035,8 +2050,6 @@ def _emit_cli_session_manifest() -> None:
         context="",
         output="",
     )
-
-    constitution_ref = _session_constitution_ref()
 
     receipt = generate_constitution_receipt(
         trace_data,
