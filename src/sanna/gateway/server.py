@@ -85,6 +85,125 @@ _DEFAULT_CIRCUIT_BREAKER_COOLDOWN = 60.0
 # Valid redaction modes
 _VALID_REDACTION_MODES = frozenset({"hash_only", "pattern_redact"})
 
+# Protocol enum for authority_decisions[].boundary_type (receipt schema).
+_AUTHORITY_BOUNDARY_TYPES = frozenset({
+    "cannot_execute", "must_escalate", "can_execute", "uncategorized",
+})
+
+# authority_decisions keys that may carry a copy of the call arguments
+# (spec Section 2.7 MODIFY recording, legacy ``params``).
+_ARG_BEARING_DECISION_KEYS = (
+    "params", "tool_input_original", "tool_input_transformed",
+)
+
+
+def _protect_text(value: str, content_mode: str | None) -> str:
+    """Protected string form of call content for a string-typed slot.
+
+    ``hashes_only`` uses the canonical lowercase SHA-256 hex (``hash_text``),
+    matching Section 2.14 / 2.22.5; every other protected state uses the
+    Section 2.14 literal ``"<redacted>"``.
+    """
+    if content_mode == "hashes_only":
+        from sanna.hashing import hash_text
+        return hash_text(value)
+    return "<redacted>"
+
+
+def _protect_decision_arguments(authority_decisions: list) -> list:
+    """Return a copy of *authority_decisions* with argument copies marked.
+
+    Any arg-bearing value is replaced by a spec section 2.11.1 marker over its
+    ``json.dumps(sort_keys=True)`` form (the section 2.11.4 serialization), so
+    an auditor holding the original can still confirm it.
+    """
+    protected: list = []
+    for entry in authority_decisions:
+        if isinstance(entry, dict) and any(
+            entry.get(k) is not None for k in _ARG_BEARING_DECISION_KEYS
+        ):
+            entry = dict(entry)
+            for key in _ARG_BEARING_DECISION_KEYS:
+                if entry.get(key) is not None:
+                    entry[key] = _make_redaction_marker(
+                        json.dumps(entry[key], sort_keys=True, default=str),
+                    )
+        protected.append(entry)
+    return protected
+
+
+def _protect_check_evidence(receipt: dict, content_mode: str | None) -> bool:
+    """Protect ``checks[].evidence`` (schema: snippets from context/output)
+    and free-text ``details`` written by custom evaluators.
+
+    Built-in check details are fixed strings and ``NOT_CHECKED`` details are
+    the constitution rule, so both stay. A custom evaluator's details (or the
+    exception text recorded when it raised) may quote the call content: the
+    middleware's ``Evaluator error (<policy>)`` label is kept and only the
+    free text after it is protected. ``passed`` / ``status`` / ``severity``
+    are untouched.
+
+    Returns ``True`` when any evidence changed, so the caller recomputes the
+    fingerprint (evidence participates via ``checks_hash``; details do not).
+    """
+    changed = False
+    for check in receipt.get("checks") or []:
+        if not isinstance(check, dict):
+            continue
+        evidence = check.get("evidence")
+        if isinstance(evidence, str) and evidence:
+            check["evidence"] = _protect_text(evidence, content_mode)
+            changed = True
+        details = check.get("details")
+        if (
+            isinstance(details, str)
+            and details
+            and check.get("replayable") is False
+            and check.get("status") != "NOT_CHECKED"
+        ):
+            label, sep, text = details.partition(": ")
+            if sep and label in _EVALUATOR_ERROR_LABELS:
+                check["details"] = (
+                    f"{label}: {_protect_text(text, content_mode)}"
+                )
+            else:
+                check["details"] = _protect_text(details, content_mode)
+    return changed
+
+
+# Labels written by sanna.middleware when a custom evaluator raises.
+_EVALUATOR_ERROR_LABELS = frozenset({
+    "Evaluator error (fail_closed)", "Evaluator error (fail_open)",
+})
+
+# Reasoning check ``details`` keys that carry codes, not call content.
+_REASONING_CODE_DETAIL_KEYS = frozenset({
+    "error", "exception_type", "judge_method",
+})
+
+
+def _protect_reasoning_details(evaluation: dict, content_mode: str | None) -> None:
+    """Protect free-text reasoning check details in place (e.g. an LLM
+    judge's ``raw_response`` / ``error_detail`` / exception ``details``,
+    which can echo the justification or arguments). Code keys and numeric
+    values (scores, thresholds, status codes, timeouts) are kept.
+    """
+    for check in evaluation.get("checks") or []:
+        details = check.get("details") if isinstance(check, dict) else None
+        if not isinstance(details, dict):
+            continue
+        for key, value in list(details.items()):
+            if key in _REASONING_CODE_DETAIL_KEYS:
+                continue
+            if isinstance(value, str):
+                if value:
+                    details[key] = _protect_text(value, content_mode)
+            elif not isinstance(value, (bool, int, float)) and value is not None:
+                details[key] = _protect_text(
+                    json.dumps(value, sort_keys=True, default=str),
+                    content_mode,
+                )
+
 
 class _PersistOutcome(enum.Enum):
     """Result of :meth:`SannaGateway._persist_receipt`.
@@ -2014,13 +2133,7 @@ class SannaGateway:
         per v1.5 Section 2.20.2). Filtering precedes schema mutation so that
         suppressed tools never reach the justification-injection step.
         """
-        from sanna.enforcement.authority import evaluate_authority
-
-        escalation_visibility = "visible"
-        if self._constitution and self._constitution.authority_boundaries:
-            escalation_visibility = (
-                self._constitution.authority_boundaries.escalation_visibility
-            )
+        escalation_visibility = self._escalation_visibility()
 
         self._suppressed_tool_names = set()  # SAN-206: reset each rebuild
         tools: list[types.Tool] = []
@@ -2032,30 +2145,11 @@ class SannaGateway:
                 prefixed = f"{ds_state.spec.name}_{original_name}"
 
                 # SAN-202: authority filtering (anti-enumeration)
-                if self._constitution is not None:
-                    policy_override = self._resolve_policy(original_name, ds_state)
-                    if policy_override == "cannot_execute":
-                        self._suppressed_tool_names.add(prefixed)  # SAN-206
-                        continue
-                    if (
-                        policy_override == "must_escalate"
-                        and escalation_visibility == "suppressed"
-                    ):
-                        self._suppressed_tool_names.add(prefixed)  # SAN-206
-                        continue
-                    if policy_override is None:
-                        decision = evaluate_authority(
-                            original_name, {}, self._constitution,
-                        )
-                        if decision.decision == "halt":
-                            self._suppressed_tool_names.add(prefixed)  # SAN-206
-                            continue
-                        if (
-                            decision.decision == "escalate"
-                            and escalation_visibility == "suppressed"
-                        ):
-                            self._suppressed_tool_names.add(prefixed)  # SAN-206
-                            continue
+                if self._is_suppressed_tool(
+                    original_name, ds_state, escalation_visibility,
+                ):
+                    self._suppressed_tool_names.add(prefixed)  # SAN-206
+                    continue
 
                 # Block G: mutate schema to add _justification if required
                 effective_dict = tool_dict
@@ -2078,6 +2172,38 @@ class SannaGateway:
         # Block E: add gateway meta-tools (not prefixed)
         tools.extend(_build_meta_tools())
         return tools
+
+    def _escalation_visibility(self) -> str:
+        if self._constitution and self._constitution.authority_boundaries:
+            return self._constitution.authority_boundaries.escalation_visibility
+        return "visible"
+
+    def _is_suppressed_tool(
+        self,
+        original_name: str,
+        ds_state: _DownstreamState,
+        escalation_visibility: str,
+    ) -> bool:
+        """SAN-202 anti-enumeration predicate: is this tool withheld from
+        tools/list? Always ``False`` without a constitution (passthrough)."""
+        if self._constitution is None:
+            return False
+        policy_override = self._resolve_policy(original_name, ds_state)
+        if policy_override == "cannot_execute":
+            return True
+        if policy_override == "must_escalate":
+            return escalation_visibility == "suppressed"
+        if policy_override is not None:
+            return False
+        from sanna.enforcement.authority import evaluate_authority
+
+        decision = evaluate_authority(original_name, {}, self._constitution)
+        if decision.decision == "halt":
+            return True
+        return (
+            decision.decision == "escalate"
+            and escalation_visibility == "suppressed"
+        )
 
     # -- downstream lookup ---------------------------------------------------
 
@@ -2293,9 +2419,16 @@ class SannaGateway:
 
         # Remove old entries for this downstream
         old_tools = list(ds_state.tool_map.keys())
+        # Once a tool list has been delivered, keep this downstream's
+        # suppressed names in step with its refreshed catalog so routing
+        # never forwards a tool that tools/list withholds.
+        refresh_suppressed = self._manifest_emitted
+        escalation_visibility = self._escalation_visibility()
         for prefixed in old_tools:
             self._tool_map.pop(prefixed, None)
             self._tool_to_downstream.pop(prefixed, None)
+            if refresh_suppressed:
+                self._suppressed_tool_names.discard(prefixed)
         ds_state.tool_map.clear()
 
         # Re-add tools from current downstream
@@ -2304,6 +2437,10 @@ class SannaGateway:
             ds_state.tool_map[prefixed] = tool["name"]
             self._tool_map[prefixed] = tool["name"]
             self._tool_to_downstream[prefixed] = name
+            if refresh_suppressed and self._is_suppressed_tool(
+                tool["name"], ds_state, escalation_visibility,
+            ):
+                self._suppressed_tool_names.add(prefixed)
 
     def _make_unhealthy_result(
         self, prefixed_name: str, ds_state: _DownstreamState,
@@ -2363,7 +2500,30 @@ class SannaGateway:
         self._sink = sink
 
     def configure_content_mode(self, mode: str, source: str = "local_config") -> None:
-        """Set content mode for receipt metadata attestation."""
+        """Set the receipt content mode (spec Section 2.14).
+
+        Not calling this keeps the default (no ``content_mode``
+        declaration). An explicit *mode* must be ``"full"``,
+        ``"redacted"`` or ``"hashes_only"`` and *source* a schema
+        ``content_mode_source`` value; anything else raises ``ValueError``
+        and leaves the gateway unchanged, so an unrecognized mode can never
+        fall back to persisting raw content.
+        """
+        from sanna.gateway.config import (
+            VALID_CONTENT_MODE_SOURCES,
+            VALID_CONTENT_MODES,
+        )
+
+        if not isinstance(mode, str) or mode not in VALID_CONTENT_MODES:
+            raise ValueError(
+                f"Invalid content_mode {mode!r}; expected one of "
+                f"{', '.join(VALID_CONTENT_MODES)}"
+            )
+        if not isinstance(source, str) or source not in VALID_CONTENT_MODE_SOURCES:
+            raise ValueError(
+                f"Invalid content_mode_source {source!r}; expected one of "
+                f"{', '.join(VALID_CONTENT_MODE_SOURCES)}"
+            )
         self._content_mode = mode
         self._content_mode_source = source
 
@@ -2434,7 +2594,10 @@ class SannaGateway:
         # Since SEC-1, redaction markers are applied BEFORE signing in
         # _generate_receipt(), so the receipt already contains markers and
         # its hashes/fingerprint/signature are consistent with them.
-        if self._redaction_config.enabled:
+        # content_mode='redacted' applies markers without a redaction config;
+        # such receipts declare redacted_fields and get the same suffix
+        # (spec section 2.11.5).
+        if self._redaction_config.enabled or receipt.get("redacted_fields"):
             redacted_filename = f"{safe_ts}_{receipt_id}.redacted.json"
             redacted_path = store_dir / redacted_filename
             try:
@@ -2592,6 +2755,12 @@ class SannaGateway:
 
         parent_receipts chains to the active session_manifest's full_fingerprint
         so verifiers can reconstruct the anti-enumeration signal.
+
+        The envelope follows the documented anomaly shape (same as the CLI /
+        HTTP interceptors): ``inputs.query`` names the attempted tool and
+        ``inputs.context`` is empty. The suppressed call's ``arguments`` are
+        never recorded, and the tool name in ``inputs.query`` gets the same
+        Section 2.22.5 content_mode treatment as ``attempted_tool``.
         """
         from sanna.middleware import (
             generate_constitution_receipt,
@@ -2601,12 +2770,6 @@ class SannaGateway:
         from sanna.receipt import HaltEvent
 
         correlation_id = f"anomaly-{uuid.uuid4().hex[:12]}"
-        trace_data = build_trace_data(
-            correlation_id=correlation_id,
-            query=f"tools/call name={attempted_tool}",
-            context=str(arguments),
-            output="",
-        )
 
         enforcement_obj = HaltEvent(
             halted=True,
@@ -2616,7 +2779,17 @@ class SannaGateway:
             timestamp=datetime.now(timezone.utc).isoformat(),
         )
 
+        protected_tool = attempted_tool
         try:
+            protected_tool = redact_attempted_field(
+                attempted_tool, self._content_mode,
+            )
+            trace_data = build_trace_data(
+                correlation_id=correlation_id,
+                query=f"tools/call name={protected_tool}",
+                context="",
+                output="",
+            )
             receipt = generate_constitution_receipt(
                 trace_data,
                 check_configs=[],
@@ -2628,7 +2801,7 @@ class SannaGateway:
                 ),
                 extensions={
                     "com.sanna.anomaly": {
-                        "attempted_tool": redact_attempted_field(attempted_tool, self._content_mode),
+                        "attempted_tool": protected_tool,
                         "suppression_basis": "session_manifest",
                     },
                 },
@@ -2652,7 +2825,7 @@ class SannaGateway:
             await self._persist_receipt_async(receipt)
             logger.info(
                 "invocation_anomaly receipt emitted (tool=%s, parent_fingerprint=%s)",
-                attempted_tool,
+                protected_tool,
                 self._manifest_full_fingerprint[:16] if self._manifest_full_fingerprint else "none",
             )
         except Exception as exc:
@@ -2679,17 +2852,20 @@ class SannaGateway:
         if name == _META_TOOL_DENY:
             return await self._handle_deny(arguments or {})
 
+        # SAN-206: a tool withheld from tools/list is not routable even though
+        # its downstream route still exists. Checked before routing, so it is
+        # never forwarded or enforced; the agent gets the same public error
+        # as an unknown name (anti-enumeration), and the attempt is recorded
+        # as an invocation_anomaly chained to the active session_manifest
+        # (spec v1.5 Sections 2.12, 2.15.1, 2.22.4). Without a constitution
+        # the set is empty and calls pass through unchanged.
+        suppressed = name in self._suppressed_tool_names
+        if suppressed and self._manifest_full_fingerprint is not None:
+            await self._emit_invocation_anomaly(name, arguments or {})
+
         # Route to correct downstream
-        lookup = self._get_ds_for_tool(name)
+        lookup = None if suppressed else self._get_ds_for_tool(name)
         if lookup is None:
-            # SAN-206: emit invocation_anomaly receipt if the tool was
-            # suppressed at session start. Distinguishes anti-enumeration
-            # signal from agent typo. Spec v1.5 Section 2.12 + 2.16.3.
-            if (
-                name in self._suppressed_tool_names
-                and self._manifest_full_fingerprint is not None
-            ):
-                await self._emit_invocation_anomaly(name, arguments or {})
             return types.CallToolResult(
                 content=[types.TextContent(
                     type="text", text=f"Unknown tool: {name}",
@@ -2786,7 +2962,7 @@ class SannaGateway:
                                     probe_result,
                                 ),
                                 server_name=ds_state.spec.name,
-                                boundary_type="downstream_unhealthy",
+                                failure_class="downstream_unhealthy",
                             )
                             self._last_receipt = receipt
                             await self._persist_receipt_async(receipt)
@@ -2803,7 +2979,7 @@ class SannaGateway:
                         arguments=arguments,
                         error_text=_extract_result_text(error_result),
                         server_name=ds_state.spec.name,
-                        boundary_type="downstream_unhealthy",
+                        failure_class="downstream_unhealthy",
                     )
                     self._last_receipt = receipt
                     await self._persist_receipt_async(receipt)
@@ -2819,7 +2995,7 @@ class SannaGateway:
                     arguments=arguments,
                     error_text=_extract_result_text(error_result),
                     server_name=ds_state.spec.name,
-                    boundary_type="downstream_unhealthy",
+                    failure_class="downstream_unhealthy",
                 )
                 self._last_receipt = receipt
                 await self._persist_receipt_async(receipt)
@@ -3172,6 +3348,8 @@ class SannaGateway:
             escalation_id=entry.escalation_id,
             server_name=server_name,
             reasoning_evaluation=reasoning_evaluation,
+            # result_text embeds "parameters": arguments
+            result_echoes_arguments=True,
         )
 
         # 4. Store the parent (escalation) receipt first, then persist the
@@ -3900,6 +4078,33 @@ class SannaGateway:
 
     # -- error receipt generation (Block F) -----------------------------------
 
+    def _applicable_boundary_type(
+        self,
+        original_name: str,
+        arguments: dict[str, Any],
+        server_name: str | None,
+    ) -> str:
+        """Authority boundary that applies to a call, for a receipt whose
+        outcome was not an authority decision (e.g. a downstream failure).
+
+        Resolved exactly as for an enforced call (operator policy, then the
+        constitution's authority boundaries); a value outside the protocol
+        ``authority_decisions[].boundary_type`` enum becomes
+        ``"uncategorized"``.
+        """
+        if self._constitution is None:
+            return "uncategorized"
+        ds_state = (
+            self._downstream_states.get(server_name)
+            if server_name is not None else None
+        )
+        boundary = self._resolve_authority_decision(
+            original_name, arguments, ds_state,
+        ).boundary_type
+        if boundary in _AUTHORITY_BOUNDARY_TYPES:
+            return boundary
+        return "uncategorized"
+
     def _generate_error_receipt(
         self,
         *,
@@ -3908,7 +4113,7 @@ class SannaGateway:
         arguments: dict[str, Any],
         error_text: str,
         server_name: str | None = None,
-        boundary_type: str = "execution_failed",
+        failure_class: str = "execution_failed",
         reasoning_evaluation: Any = None,
     ) -> dict:
         """Generate an error receipt for downstream failures.
@@ -3917,11 +4122,16 @@ class SannaGateway:
         error occurs.
 
         Args:
-            boundary_type: The failure classification.  Use
+            failure_class: Diagnostic failure classification, e.g.
                 ``"downstream_unhealthy"`` for connection/circuit-breaker
-                failures and ``"execution_failed"`` for downstream
-                runtime errors.  Policy blocks use ``"cannot_execute"``
-                (set elsewhere, not here).
+                failures or ``"execution_failed"`` for downstream runtime
+                errors.  It is recorded in the ``com.sanna.gateway``
+                extension (``boundary_type`` / ``enforcement.level``) and in
+                the decision reason, never as the protocol
+                ``authority_decisions[].boundary_type``, which carries the
+                authority boundary that applies to the call
+                (``cannot_execute`` / ``must_escalate`` / ``can_execute``)
+                or ``uncategorized``.
             reasoning_evaluation: Optional reasoning evaluation result
                 to preserve in the error receipt for audit purposes.
         """
@@ -3930,14 +4140,16 @@ class SannaGateway:
 
         decision = AuthorityDecision(
             decision="halt",
-            reason=f"Downstream error: {error_text}",
-            boundary_type=boundary_type,
+            reason=f"Downstream error ({failure_class}): {error_text}",
+            boundary_type=failure_class,
         )
         authority_decisions = [{
             "action": original_name,
             "decision": "halt",
             "reason": decision.reason,
-            "boundary_type": boundary_type,
+            "boundary_type": self._applicable_boundary_type(
+                original_name, arguments, server_name,
+            ),
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }]
         enforcement_obj = HaltEvent(
@@ -3985,6 +4197,7 @@ class SannaGateway:
         server_name: str | None = None,
         downstream_is_error: bool = False,
         reasoning_evaluation: Any = None,
+        result_echoes_arguments: bool = False,
     ) -> dict:
         """Generate and optionally sign a gateway receipt.
 
@@ -3994,6 +4207,29 @@ class SannaGateway:
         auditability.  The ``_justification`` key in arguments is
         extracted and hashed separately, then stripped from the
         forwarded arguments.
+
+        Content mode (spec Section 2.14) is honored on the receipt only;
+        downstream forwarding and the agent-facing result are unaffected:
+
+        - ``hashes_only``: ``inputs`` / ``outputs`` are stored as empty
+          objects while the original ``context_hash`` / ``output_hash`` are
+          preserved (the TS gateway shape). ``extensions["com.sanna.gateway"]``
+          carries the Appendix E.4 declaration (``content_mode``,
+          ``content_mode_source``, ``content_stripped``) plus the
+          ``content_omission`` object matching the TS producer, all inside
+          the fingerprint.
+        - ``redacted``: spec section 2.11.1 markers are applied to
+          ``inputs.context`` / ``outputs.response``. A configured
+          ``RedactionConfig`` field selection is honored as-is; without one,
+          both slots are marked.
+
+        In either mode, and whenever markers are applied, duplicate copies
+        of call content are protected too: ``checks[].evidence`` snippets,
+        custom-evaluator ``checks[].details`` / exception text (label kept),
+        free-text reasoning check details (codes and numbers kept),
+        arg-bearing ``authority_decisions`` keys, and (when
+        ``result_echoes_arguments``) a result text that embeds the arguments
+        whenever the arguments slot is protected.
         """
         from sanna.middleware import (
             generate_constitution_receipt,
@@ -4122,6 +4358,58 @@ class SannaGateway:
         if override_detail:
             extensions["gateway"]["override_detail"] = override_detail
 
+        # Content mode (spec Section 2.14). Receipt-only: forwarding and the
+        # agent-facing result were produced above from the raw values.
+        content_mode = self._content_mode or None
+        hashes_only = content_mode == "hashes_only"
+        if hashes_only:
+            # Content is stripped, not marked, so the original digests stay.
+            marker_fields: list[str] = []
+        elif self._redaction_config.enabled:
+            marker_fields = list(self._redaction_config.fields)
+        elif content_mode == "redacted":
+            marker_fields = ["arguments", "result_text"]
+        else:
+            marker_fields = []
+        if (
+            result_echoes_arguments
+            and "arguments" in marker_fields
+            and "result_text" not in marker_fields
+        ):
+            marker_fields.append("result_text")
+        protect_duplicates = (
+            hashes_only or content_mode == "redacted" or bool(marker_fields)
+        )
+
+        if hashes_only:
+            # Spec Appendix E.4 declaration, bound by extensions_hash.
+            declaration: dict[str, Any] = {
+                "content_mode": "hashes_only",
+                "content_stripped": True,
+                # Matches TS hashesOnlyContentOmission() exactly.
+                "content_omission": {
+                    "content_mode": "hashes_only",
+                    "omitted_paths": ["inputs", "outputs"],
+                    "retained_digests": ["context_hash", "output_hash"],
+                    "independently_rehashable": False,
+                },
+            }
+            source = getattr(self, "_content_mode_source", None)
+            if source:
+                declaration["content_mode_source"] = source
+            extensions["com.sanna.gateway"].update(declaration)
+
+        if protect_duplicates and authority_decisions:
+            authority_decisions = _protect_decision_arguments(
+                authority_decisions,
+            )
+        # Before receipt generation so extensions_hash binds the protected form.
+        reasoning_dict = extensions["com.sanna.gateway"].get(
+            "reasoning_evaluation",
+        )
+        if protect_duplicates and isinstance(reasoning_dict, dict):
+            _protect_reasoning_details(reasoning_dict, content_mode)
+
         # PY10: Receipt chaining — link to prior receipt if available
         parent_receipts_list = None
         if escalation_resolution is not None:
@@ -4174,10 +4462,36 @@ class SannaGateway:
         # signature covers the markers (not the original PII).  The
         # verifier recognises the markers and can confirm content
         # integrity via the embedded original_hash.
-        if self._redaction_config.enabled:
+        # Empty arguments / an empty result are still call content of a
+        # selected field, so they are marked too (marker of ""), keeping a
+        # content_mode='redacted' declaration backed by a valid marker.
+        if marker_fields:
             receipt, _redacted = _apply_redaction_markers(
-                receipt, self._redaction_config.fields,
+                receipt, marker_fields, mark_empty=True,
             )
+
+        # Check evidence quotes context/output snippets; protect it and
+        # rebind the fingerprint (evidence feeds checks_hash) before signing.
+        if protect_duplicates and _protect_check_evidence(
+            receipt, content_mode,
+        ):
+            from sanna.fingerprint import compute_fingerprints
+
+            fps = compute_fingerprints(receipt)
+            if fps is None:
+                raise ValueError(
+                    "compute_fingerprints returned None after evidence "
+                    f"protection for cv={receipt.get('checks_version')!r}"
+                )
+            receipt["full_fingerprint"] = fps.full_fingerprint
+            receipt["receipt_fingerprint"] = fps.receipt_fingerprint
+
+        # hashes_only: strip content last. context_hash / output_hash keep
+        # the digests of the original content and the fingerprint already
+        # binds them, so stripping does not change the fingerprint.
+        if hashes_only:
+            receipt["inputs"] = {}
+            receipt["outputs"] = {}
 
         # Sign receipt if key provided
         if self._signing_key_path is not None:

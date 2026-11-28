@@ -782,3 +782,54 @@ class TestUnusedConfigWarning:
 
         warning_msgs = [r.message for r in caplog.records if r.levelno == logging.WARNING]
         assert any("receipt_store_mode" in m and "not yet supported" in m for m in warning_msgs)
+
+
+# =============================================================================
+# content_mode
+# =============================================================================
+
+
+class TestContentMode:
+    """gateway.content_mode: omitted/null keeps the default; any explicit
+    value must be a recognized mode, rejected at load (before the gateway is
+    built or any receipt is written)."""
+
+    @staticmethod
+    def _config(const_path, key_path, line):
+        return f"""\
+        gateway:
+          constitution: {const_path}
+          signing_key: {key_path}
+          {line}
+
+        downstream:
+          - name: mock
+            command: echo
+        """
+
+    @pytest.mark.parametrize(("line", "expected"), [
+        ("", ""),
+        ("content_mode: null", ""),
+        ("content_mode: full", "full"),
+        ("content_mode: redacted", "redacted"),
+        ("content_mode: hashes_only", "hashes_only"),
+    ])
+    def test_recognized_or_omitted(self, tmp_path, signed_files, line, expected):
+        cfg_path = _write_config(tmp_path, self._config(*signed_files, line))
+        assert load_gateway_config(cfg_path).content_mode == expected
+
+    @pytest.mark.parametrize("line", [
+        "content_mode: raw",
+        "content_mode: hash_only",
+        "content_mode: Redacted",
+        'content_mode: ""',
+        "content_mode: 1",
+        "content_mode: true",
+        "content_mode: [redacted]",
+    ])
+    def test_unrecognized_explicit_value_rejected(
+        self, tmp_path, signed_files, line,
+    ):
+        cfg_path = _write_config(tmp_path, self._config(*signed_files, line))
+        with pytest.raises(GatewayConfigError, match="Invalid content_mode"):
+            load_gateway_config(cfg_path)

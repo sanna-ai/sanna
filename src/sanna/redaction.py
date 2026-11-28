@@ -115,7 +115,12 @@ def _make_redaction_marker(original_value: str) -> dict:
     return {"__redacted__": True, "original_hash": digest}
 
 
-def _apply_redaction_markers(receipt: dict, redaction_fields: list[str]) -> tuple[dict, list[str]]:
+def _apply_redaction_markers(
+    receipt: dict,
+    redaction_fields: list[str],
+    *,
+    mark_empty: bool = False,
+) -> tuple[dict, list[str]]:
     """Replace redactable field values with deterministic markers.
 
     Modifies the receipt **in place** and recomputes ``context_hash``,
@@ -129,6 +134,11 @@ def _apply_redaction_markers(receipt: dict, redaction_fields: list[str]) -> tupl
         redaction_fields: List of field names to redact
             (``"arguments"`` maps to ``inputs.context``,
              ``"result_text"`` maps to ``outputs.response``).
+        mark_empty: When ``True``, a selected slot holding an empty payload
+            (``None`` or ``""``, which receipt generation stores for empty
+            arguments / an empty result) is still replaced by the marker of
+            the empty string, so a selected field is always marked.  Off by
+            default (empty slots are left as-is).
 
     Returns:
         A tuple of ``(receipt, redacted_paths)`` where
@@ -137,8 +147,22 @@ def _apply_redaction_markers(receipt: dict, redaction_fields: list[str]) -> tupl
     """
     redacted_paths: list[str] = []
 
-    # Apply markers to specified fields
-    if "arguments" in redaction_fields:
+    if mark_empty:
+        for field_name, section, key in (
+            ("arguments", "inputs", "context"),
+            ("result_text", "outputs", "response"),
+        ):
+            slot = receipt.get(section)
+            if (
+                field_name in redaction_fields
+                and isinstance(slot, dict)
+                and slot.get(key) in (None, "")
+            ):
+                slot[key] = _make_redaction_marker("")
+                redacted_paths.append(f"{section}.{key}")
+
+    # Apply markers to specified fields (not already marked as empty above)
+    if "arguments" in redaction_fields and "inputs.context" not in redacted_paths:
         ctx = (receipt.get("inputs") or {}).get("context")
         if ctx:
             # FIX-12: If the value is already a dict with __redacted__: True,
@@ -156,7 +180,7 @@ def _apply_redaction_markers(receipt: dict, redaction_fields: list[str]) -> tupl
                 receipt["inputs"]["context"] = _make_redaction_marker(ctx)
                 redacted_paths.append("inputs.context")
 
-    if "result_text" in redaction_fields:
+    if "result_text" in redaction_fields and "outputs.response" not in redacted_paths:
         resp = (receipt.get("outputs") or {}).get("response")
         if resp:
             # FIX-12: Same injection guard for outputs.response
@@ -174,6 +198,7 @@ def _apply_redaction_markers(receipt: dict, redaction_fields: list[str]) -> tupl
 
     if not redacted_paths:
         return receipt, redacted_paths
+    redacted_paths.sort()  # inputs.context before outputs.response
 
     # Recompute content hashes from marker-bearing inputs/outputs
     inputs = receipt.get("inputs", {})
