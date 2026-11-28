@@ -220,6 +220,47 @@ def hash_receipt_obj(
     return sha256_hex(receipt_canonical_json_bytes(obj, profile), truncate)
 
 
+#: Largest magnitude every receipt reader decodes exactly: JSON parsers that
+#: map numbers to IEEE-754 doubles (JavaScript, the TypeScript SDK) round
+#: integers beyond 2**53 - 1, so receipt content outside this range cannot be
+#: verified with the same bytes across SDKs.
+RECEIPT_MAX_INTEGER = 2**53 - 1
+
+
+def ensure_receipt_integers_interoperable(obj: Any, path: str = "$") -> None:
+    """Reject numbers outside -(2**53 - 1)..2**53 - 1 in receipt content.
+
+    Applied by receipt writers (``generate_receipt``, the middleware
+    producers ``generate_constitution_receipt`` /
+    ``_generate_no_invariants_receipt`` over the full receipt, and receipt
+    signing) before anything is signed or returned. Verification does not use
+    it, so already-written receipts keep their existing outcome. Booleans are
+    not numbers here; NaN, Infinity and in-range non-integer floats keep the
+    errors of the existing float rules.
+
+    Raises:
+        ValueError: naming the JSON path of the first out-of-range number.
+    """
+    if isinstance(obj, bool):
+        return
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return  # NaN / Infinity: rejected by the existing float rules
+    if isinstance(obj, (int, float)):
+        # Python compares int and float exactly, with no overflow.
+        if abs(obj) > RECEIPT_MAX_INTEGER:
+            raise ValueError(
+                f"Number {obj!r} at {path} is outside the interoperable receipt "
+                f"integer range -(2**53 - 1)..2**53 - 1. Store it as a string."
+            )
+        return
+    if isinstance(obj, dict):
+        for key, val in obj.items():
+            ensure_receipt_integers_interoperable(val, f"{path}.{key}")
+    elif isinstance(obj, (list, tuple)):
+        for idx, val in enumerate(obj):
+            ensure_receipt_integers_interoperable(val, f"{path}[{idx}]")
+
+
 def receipt_key_orders_diverge(obj: Any) -> bool:
     """True iff some object in *obj* orders its property names differently
     under the legacy UTF-16 profile than under the canonical UTF-8 profile.

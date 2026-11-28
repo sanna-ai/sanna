@@ -10,7 +10,9 @@ from datetime import datetime, timezone
 from typing import Optional, Any, List, Tuple
 
 from .fingerprint import compute_fingerprints
-from .hashing import hash_text, hash_obj, EMPTY_HASH
+from .hashing import (
+    hash_text, hash_obj, EMPTY_HASH, ensure_receipt_integers_interoperable,
+)
 
 
 # =============================================================================
@@ -751,6 +753,16 @@ def generate_receipt(
             }
     else:
         enforcement_obj_dict = None
+
+    # Every SDK must read this receipt's numbers exactly (|n| <= 2**53 - 1).
+    ensure_receipt_integers_interoperable({
+        "inputs": inputs,
+        "outputs": outputs,
+        "constitution_ref": constitution_dict,
+        "enforcement": enforcement_dict,
+        "parent_receipts": parent_receipts,
+        "agent_identity": agent_identity,
+    })
 
     # Strip mutable constitution_approval before hashing (parity with middleware/verify).
     if constitution_dict:

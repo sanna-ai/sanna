@@ -35,6 +35,7 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from .fingerprint import compute_fingerprints
 from .hashing import (
     canonical_json_bytes,
+    ensure_receipt_integers_interoperable,
     hash_receipt_obj,
     receipt_canonical_json_bytes,
     receipt_key_orders_diverge,
@@ -513,6 +514,8 @@ def _sign_receipt_with_key(
     signable = copy.deepcopy(receipt_dict)
     signable["receipt_signature"] = sig_block
     signable = sanitize_for_signing(signable)
+    # No receipt signature over numbers another SDK cannot read exactly.
+    ensure_receipt_integers_interoperable(signable)
     data = receipt_canonical_json_bytes(signable, _receipt_signing_profile(signable))
 
     signature_b64 = sign_bytes(data, private_key)
@@ -538,6 +541,10 @@ def sign_receipt(
     committed in UTF-16 property order signs in that same order, so the
     result verifies under one profile. Receipt id, hashes and fingerprints
     are never rewritten.
+
+    Raises ``ValueError`` (receipt left unchanged) when any number in the
+    receipt is outside -(2**53 - 1)..2**53 - 1, the range every SDK reads
+    exactly; see ``sanna.hashing.ensure_receipt_integers_interoperable``.
     """
     private_key = load_private_key(private_key_path)
     return _sign_receipt_with_key(receipt_dict, private_key, signed_by)
