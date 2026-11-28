@@ -7,6 +7,7 @@ import pytest
 
 pytest.importorskip("mcp", reason="mcp extra not installed")
 
+from sanna.redaction import RedactionConfig
 from sanna.verify_manifest import verify_session_manifest_receipt, verify_invocation_anomaly_receipt
 
 from sanna.constitution import (
@@ -71,6 +72,7 @@ def _make_gateway(constitution, captured_receipts):
     gw._suppressed_tool_names = set()
     gw._signing_key_path = None
     gw._content_mode = ""
+    gw._redaction_config = RedactionConfig()
     gw._content_mode_source = None
     gw._tool_to_downstream = {}
 
