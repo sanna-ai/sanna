@@ -764,3 +764,104 @@ def test_no_policy_reference_stores_no_session_manifest(tmp_path, mode):
         assert len(sink.of("cli_invocation_halted")) == 1
         assert not sink.of("cli_invocation_anomaly")
     assert not sink.of("session_manifest")
+
+
+# =============================================================================
+# Omitted cli_permissions under an activated CLI interceptor
+# =============================================================================
+#
+# The evaluator allows every invocation when the block is omitted, so the
+# active interceptor's manifest describes that permissive default exactly as a
+# declared empty permissive block (never as a declared empty strict one).
+# Generic generate_manifest callers keep omitting the undeclared surface.
+
+# Documented compatibility policy with no cli_permissions block (unchanged).
+_NO_CLI_POLICY = Path(__file__).parent / "constitutions" / "with_authority.yaml"
+
+
+def _without_cli_block():
+    d = _constitution_dict([])
+    del d["cli_permissions"]
+    return parse_constitution(d)
+
+
+def _declared_empty_cli(mode, content_mode):
+    cons = parse_constitution(_constitution_dict([], mode=mode))
+    return generate_manifest(cons, surfaces=["cli"], content_mode=content_mode)["surfaces"]["cli"]
+
+
+@pytest.mark.parametrize("content_mode", [None, "redacted", "hashes_only"])
+def test_omitted_cli_block_reads_as_declared_empty_permissive(content_mode):
+    implicit = _without_cli_block()
+    assert implicit.cli_permissions is None
+    assert evaluate_cli_authority("anything", [], implicit).decision == "allow"
+
+    def cli(cons, **kw):
+        out = generate_manifest(cons, surfaces=["cli"], content_mode=content_mode, **kw)
+        return out["surfaces"].get("cli")
+
+    # Generic callers: unrequested default output unchanged.
+    assert cli(implicit) is None
+    assert cli(implicit, cli_interceptor_active=False) is None
+    assert generate_manifest(implicit, content_mode=content_mode)["surfaces"] == {}
+
+    active = cli(implicit, cli_interceptor_active=True)
+    permissive = _declared_empty_cli("permissive", content_mode)
+    strict = _declared_empty_cli("strict", content_mode)
+    assert active == permissive
+    assert strict["mode"] == "strict"
+    assert active != strict
+    # Same reason / aggregation treatment as the declared block: redacted
+    # drops suppression_reasons and adds no aggregate for nothing suppressed.
+    expected = {"patterns_delivered": [], "patterns_suppressed": [], "mode": "permissive"}
+    if content_mode != "redacted":
+        expected["suppression_reasons"] = {}
+    assert active == expected
+
+    # A declared block is unaffected by the activation signal.
+    for declared in ("strict", "permissive"):
+        cons = parse_constitution(_constitution_dict([], mode=declared))
+        assert cli(cons, cli_interceptor_active=True) == cli(cons)
+    # The signal never adds a surface the caller filtered out.
+    assert generate_manifest(implicit, surfaces=["http"], content_mode=content_mode,
+                             cli_interceptor_active=True)["surfaces"] == {}
+
+    receipt = _manifest_receipt(active)
+    if content_mode is not None:
+        receipt["content_mode"] = content_mode
+    fails = [c for c in verify_session_manifest_receipt(receipt) if c.status == "FAIL"]
+    assert not fails, fails
+
+
+@pytest.mark.parametrize("content_mode", [None, "redacted", "hashes_only"])
+def test_omitted_cli_block_stored_manifest_with_authority_policy(content_mode):
+    """The actual compatibility policy, real startup with an independent
+    receipt signer: the stored manifest describes the permissive default, the
+    strict reader accepts it, the policy reference is the loaded policy's and
+    the file is left untouched."""
+    from sanna.constitution import load_constitution
+    from sanna.crypto import verify_receipt_signature_from_pem
+
+    original = _NO_CLI_POLICY.read_bytes()
+    loaded = load_constitution(_NO_CLI_POLICY)
+    assert loaded.cli_permissions is None
+
+    private_pem, public_pem = _receipt_signer()
+    sink = CaptureSink()
+    patch_subprocess(constitution_path=str(_NO_CLI_POLICY), sink=sink, agent_id="test-agent",
+                     mode="enforce", content_mode=content_mode, signing_key=private_pem)
+    subprocess.run(["echo", ARG_TOKEN], stdout=subprocess.DEVNULL)
+
+    (manifest,) = sink.of("session_manifest")
+    assert manifest["status"] == "PASS"
+    assert manifest["enforcement_surface"] == "cli_interceptor"
+    surfaces = manifest["extensions"]["com.sanna.manifest"]["surfaces"]
+    assert surfaces == {"cli": _declared_empty_cli("permissive", content_mode)}
+    fails = [c for c in verify_session_manifest_receipt(manifest) if c.status == "FAIL"]
+    assert not fails, fails
+    assert verify_receipt_signature_from_pem(manifest, public_pem)
+    assert manifest["constitution_ref"]["policy_hash"] == loaded.policy_hash
+
+    assert len(sink.of("cli_invocation_allowed")) == 1
+    assert not sink.of("cli_invocation_anomaly")
+    assert _NO_CLI_POLICY.read_bytes() == original

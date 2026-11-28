@@ -2032,6 +2032,9 @@ def _emit_cli_session_manifest() -> None:
             constitution,
             surfaces=["cli"],
             content_mode=content_mode,
+            # This interceptor is active: an undeclared cli_permissions block
+            # is described as its effective permissive default.
+            cli_interceptor_active=True,
         )
         status_override = "PASS"
     except Exception as exc:

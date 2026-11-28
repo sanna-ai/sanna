@@ -46,6 +46,8 @@ def generate_manifest(
     mcp_tools: Optional[list[str]] = None,
     surfaces: Optional[list[str]] = None,
     content_mode: Optional[str] = None,
+    *,
+    cli_interceptor_active: bool = False,
 ) -> dict[str, Any]:
     """Generate the com.sanna.manifest extension dict for a session.
 
@@ -63,6 +65,14 @@ def generate_manifest(
         content_mode: Optional content mode. "redacted" applies
             v1.5 Section 2.14 (post-SAN-377) redaction. "hashes_only"
             replaces names with SHA-256 hex via canonical hash_text.
+        cli_interceptor_active: Set only by an activated CLI interceptor
+            (enforcement_surface ``cli_interceptor``). When the constitution
+            declares no ``cli_permissions`` block, the evaluator allows every
+            invocation, so the cli surface then describes that effective
+            default: empty lists, no reasons, ``mode: "permissive"`` -- the
+            same bytes (and content-mode treatment) as a declared empty
+            permissive block. Default False: generic callers keep omitting
+            an undeclared cli surface. No effect when the block is declared.
 
     Returns:
         A dict with keys: version, composition_basis, surfaces. surfaces
@@ -75,7 +85,7 @@ def generate_manifest(
     if mcp_tools is not None:
         surfaces_dict["mcp"] = _generate_mcp_surface(constitution, mcp_tools)
 
-    if constitution is not None and constitution.cli_permissions is not None:
+    if constitution is not None and (constitution.cli_permissions is not None or cli_interceptor_active):
         surfaces_dict["cli"] = _generate_cli_surface(constitution)
 
     if constitution is not None and constitution.api_permissions is not None:
@@ -248,14 +258,6 @@ def _generate_cli_surface(constitution: Constitution) -> dict[str, Any]:
     listed once.
     """
     cp = constitution.cli_permissions
-    if cp is None:
-        return {
-            "patterns_delivered": [],
-            "patterns_suppressed": [],
-            "suppression_reasons": {},
-            "mode": "strict",
-        }
-
     delivered: set[str] = set()
     suppressed: set[str] = set()
     suppression_reasons: dict[str, str] = {}
@@ -270,7 +272,8 @@ def _generate_cli_surface(constitution: Constitution) -> dict[str, Any]:
         "patterns_delivered": sorted(delivered),
         "patterns_suppressed": sorted(suppressed),
         "suppression_reasons": suppression_reasons,
-        "mode": cp.mode,
+        # An active interceptor without CLI declarations allows calls by default.
+        "mode": cp.mode if cp is not None else "permissive",
     }
 
 
