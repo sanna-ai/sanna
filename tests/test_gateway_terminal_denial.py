@@ -10,7 +10,11 @@ Regression coverage for the gateway enforcement pipeline
   executed on approval.
 - Legitimate ``must_escalate`` escalation + approval keeps working, and
   documented advisory/override behavior is unchanged.
+- The saved, signed resolution receipt (approved / denied_by_policy) chains
+  to the escalation receipt's ``full_fingerprint`` (spec Section 2.12).
 
+The gateway harness here (fake downstream, signed constitution,
+``_GatewayEnv``) is reused by ``test_gateway_escalation_parent_link.py``.
 The downstream is an in-process fake that only records calls; no
 subprocess, network, or filesystem side effects outside ``tmp_path``.
 """
@@ -103,14 +107,15 @@ def _signed_constitution(
     reasoning: dict,
     cannot_execute=("delete_item",),
     subdir: str = "base",
-) -> tuple[str, str]:
+) -> tuple[str, str, str]:
+    """Signed v1.1 constitution. Returns (path, private_key, public_key)."""
     from sanna.constitution import (
         parse_constitution, sign_constitution, save_constitution,
     )
     from sanna.crypto import generate_keypair
 
     out = tmp_path / subdir
-    priv, _pub = generate_keypair(str(out / "keys"))
+    priv, pub = generate_keypair(str(out / "keys"))
     data = {
         "sanna_constitution": "1.1",
         "identity": {"agent_name": "fixture-agent", "domain": "testing"},
@@ -137,7 +142,7 @@ def _signed_constitution(
     )
     path = out / "constitution.yaml"
     save_constitution(signed, path)
-    return str(path), str(priv)
+    return str(path), str(priv), str(pub)
 
 
 def _reasoning(
@@ -145,35 +150,82 @@ def _reasoning(
     on_check_error="allow",
     auto_deny=False,
     require_for=("must_escalate", "cannot_execute"),
+    evaluate_before_escalation=True,
 ) -> dict:
     return {
         "require_justification_for": list(require_for),
         "on_missing_justification": on_missing,
         "on_check_error": on_check_error,
         "auto_deny_on_reasoning_failure": auto_deny,
+        "evaluate_before_escalation": evaluate_before_escalation,
         "checks": {
             "glc_002_minimum_substance": {"enabled": True, "min_length": 20},
         },
     }
 
 
-def _make_gateway(
-    tmp_path, reasoning: dict, policy_overrides=None,
-    approval_requires_reason: bool = False,
-):
-    const_path, key_path = _signed_constitution(tmp_path, reasoning)
-    return SannaGateway(
-        downstreams=[DownstreamSpec(
-            name="mock",
-            command="unused-fake-downstream",
-            policy_overrides=dict(policy_overrides or {}),
-        )],
-        constitution_path=const_path,
-        signing_key_path=key_path,
-        require_constitution_sig=False,
-        gateway_secret_path=str(tmp_path / "gateway_secret"),
-        approval_requires_reason=approval_requires_reason,
-    )
+class _GatewayEnv:
+    """One gateway deployment: signed constitution, keys, receipt store and
+    escalation store under ``tmp_path``.  Each ``gateway()`` call builds a
+    new instance over the same files, so a second one models a restart."""
+
+    def __init__(
+        self, tmp_path, reasoning: dict, policy_overrides=None,
+        approval_requires_reason: bool = False,
+    ):
+        self.const_path, self.priv, self.pub = _signed_constitution(
+            tmp_path, reasoning,
+        )
+        self.policy_overrides = dict(policy_overrides or {})
+        self.approval_requires_reason = approval_requires_reason
+        self.secret = tmp_path / "gateway_secret"
+        self.receipts = tmp_path / "receipts"
+        self.receipts.mkdir()
+        self.persist = tmp_path / "escalations" / "pending.json"
+
+    def gateway(self) -> SannaGateway:
+        return SannaGateway(
+            downstreams=[DownstreamSpec(
+                name="mock",
+                command="unused-fake-downstream",
+                policy_overrides=dict(self.policy_overrides),
+            )],
+            constitution_path=self.const_path,
+            signing_key_path=self.priv,
+            require_constitution_sig=False,
+            gateway_secret_path=str(self.secret),
+            approval_requires_reason=self.approval_requires_reason,
+            receipt_store_path=str(self.receipts),
+            escalation_persist_path=str(self.persist),
+        )
+
+    def stored_receipts(self) -> list[dict]:
+        return [
+            json.loads(p.read_bytes())
+            for p in sorted(self.receipts.glob("*.json"))
+        ]
+
+    def stored_escalation_pair(self, esc_id: str) -> tuple[dict, dict]:
+        """(escalation receipt, final resolution receipt) as saved."""
+        mine = [
+            r for r in self.stored_receipts()
+            if r["extensions"]["com.sanna.gateway"].get("escalation_id")
+            == esc_id
+        ]
+        final = [
+            r for r in mine
+            if "escalation_resolution" in r["extensions"]["com.sanna.gateway"]
+        ]
+        issued = [r for r in mine if r not in final]
+        assert len(issued) == 1 and len(final) == 1, mine
+        return issued[0], final[0]
+
+    def persisted_entries(self) -> dict:
+        return json.loads(self.persist.read_bytes())
+
+
+def _make_gateway(tmp_path, reasoning: dict, **kwargs) -> SannaGateway:
+    return _GatewayEnv(tmp_path, reasoning, **kwargs).gateway()
 
 
 def _record_receipt_writes(gw) -> list[dict]:
@@ -183,10 +235,49 @@ def _record_receipt_writes(gw) -> list[dict]:
 
     async def _recording(receipt):
         written.append(receipt)
-        await original(receipt)
+        return await original(receipt)
 
     gw._persist_receipt_async = _recording
     return written
+
+
+async def _emit_unrelated_receipt(gw) -> str:
+    """Emit an unrelated can_execute receipt so it becomes the gateway's
+    latest fingerprint; return that fingerprint."""
+    result = await gw._forward_call("mock_search", {"query": "fixture"})
+    assert result.isError is not True
+    fp = gw.last_receipt["full_fingerprint"]
+    assert gw._last_receipt_fingerprint == fp
+    return fp
+
+
+def _assert_publicly_valid(receipt: dict, pub: str) -> None:
+    from sanna.verify import load_schema, verify_receipt
+
+    assert receipt.get("receipt_signature"), "saved receipt must be signed"
+    result = verify_receipt(receipt, load_schema(), public_key_path=pub)
+    assert result.valid, result.errors
+    assert result.exit_code == 0
+
+
+def _assert_saved_final_links_escalation(
+    env: _GatewayEnv, esc_id: str, resolution: str, unrelated_fp: str,
+) -> tuple[dict, dict]:
+    """The saved, signed final receipt's only parent is the escalation
+    receipt's ``full_fingerprint`` (spec 2.12) — not its ``receipt_id`` UUID
+    (which stays the extension lookup ID) nor the latest unrelated receipt.
+    Both saved receipts pass public verification."""
+    issued, final = env.stored_escalation_pair(esc_id)
+    fp = issued["full_fingerprint"]
+    assert isinstance(fp, str) and len(fp) == 64
+    assert fp != unrelated_fp
+    assert final["parent_receipts"] == [fp]
+    gw_ext = final["extensions"]["com.sanna.gateway"]
+    assert gw_ext["escalation_receipt_id"] == issued["receipt_id"]
+    assert gw_ext["escalation_resolution"] == resolution
+    _assert_publicly_valid(issued, env.pub)
+    _assert_publicly_valid(final, env.pub)
+    return issued, final
 
 
 def _tighten_policy(tmp_path, gw, mode: str, reasoning: dict) -> None:
@@ -199,7 +290,7 @@ def _tighten_policy(tmp_path, gw, mode: str, reasoning: dict) -> None:
     else:
         from sanna.constitution import load_constitution
 
-        path, _ = _signed_constitution(
+        path, _, _ = _signed_constitution(
             tmp_path, reasoning,
             cannot_execute=("delete_item", "update_item"),
             subdir="tightened",
@@ -333,9 +424,12 @@ class TestPolicyTighteningBeforeApproval:
     @pytest.mark.parametrize("mode", ["operator-override", "constitution"])
     def test_valid_approval_is_denied_without_execution(self, tmp_path, mode):
         """Escalation created while update_item was must_escalate; policy
-        then tightens to cannot_execute; a fully valid approval is denied."""
+        then tightens to cannot_execute; a fully valid approval is denied.
+        The saved, signed denial receipt chains to the escalation receipt."""
         reasoning = _reasoning(on_missing="escalate")
-        gw = _make_gateway(tmp_path, reasoning)
+        env = _GatewayEnv(tmp_path, reasoning)
+        gw = env.gateway()
+        unrelated_call = [("search", {"query": "fixture"})]
 
         async def _test():
             await gw.start()
@@ -344,6 +438,7 @@ class TestPolicyTighteningBeforeApproval:
                 token = gw._compute_approval_token(
                     gw.escalation_store.get(esc_id),
                 )
+                unrelated_fp = await _emit_unrelated_receipt(gw)
                 _tighten_policy(tmp_path, gw, mode, reasoning)
                 written = _record_receipt_writes(gw)
 
@@ -354,7 +449,7 @@ class TestPolicyTighteningBeforeApproval:
                 assert result.isError is True
                 assert "Action denied by policy" in result.content[0].text
                 assert len(gw.escalation_store) == 0
-                assert _downstream_calls() == []
+                assert _downstream_calls() == unrelated_call
 
                 assert len(written) == 1
                 receipt = written[0]
@@ -366,12 +461,18 @@ class TestPolicyTighteningBeforeApproval:
                 )
                 assert gw_ext["escalation_resolution"] == "denied_by_policy"
 
+                issued, final = _assert_saved_final_links_escalation(
+                    env, esc_id, "denied_by_policy", unrelated_fp,
+                )
+                assert issued["receipt_id"] == esc_receipt["receipt_id"]
+                assert final["receipt_id"] == receipt["receipt_id"]
+
                 again = await gw._forward_call(
                     _META_TOOL_APPROVE,
                     {"escalation_id": esc_id, "approval_token": token},
                 )
                 assert "ESCALATION_NOT_FOUND" in again.content[0].text
-                assert _downstream_calls() == []
+                assert _downstream_calls() == unrelated_call
             finally:
                 await gw.shutdown()
 
@@ -464,7 +565,10 @@ class TestPermittedPathsUnchanged:
     def test_must_escalate_then_approve_executes_once(
         self, tmp_path, arguments,
     ):
-        gw = _make_gateway(tmp_path, _reasoning(on_missing="escalate"))
+        """Approval executes once; the saved, signed approval receipt chains
+        to the escalation receipt, not the latest unrelated receipt."""
+        env = _GatewayEnv(tmp_path, _reasoning(on_missing="escalate"))
+        gw = env.gateway()
 
         async def _test():
             await gw.start()
@@ -478,6 +582,7 @@ class TestPermittedPathsUnchanged:
                 esc_id = esc_data["escalation_id"]
                 assert len(gw.escalation_store) == 1
                 assert _downstream_calls() == []
+                unrelated_fp = await _emit_unrelated_receipt(gw)
 
                 entry = gw.escalation_store.get(esc_id)
                 token = gw._compute_approval_token(entry)
@@ -488,11 +593,17 @@ class TestPermittedPathsUnchanged:
                 assert approved.isError is not True
                 assert len(gw.escalation_store) == 0
                 assert _downstream_calls() == [
+                    ("search", {"query": "fixture"}),
                     ("update_item",
                      {"item_id": "fixture-2", "name": "renamed"}),
                 ]
                 gw_ext = gw.last_receipt["extensions"]["com.sanna.gateway"]
                 assert gw_ext["escalation_resolution"] == "approved"
+
+                _, final = _assert_saved_final_links_escalation(
+                    env, esc_id, "approved", unrelated_fp,
+                )
+                assert final["receipt_id"] == gw.last_receipt["receipt_id"]
             finally:
                 await gw.shutdown()
 

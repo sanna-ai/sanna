@@ -31,6 +31,7 @@ import logging
 import asyncio as _asyncio
 from sanna.utils.safe_json import safe_json_load
 import os
+import re
 import stat
 import sys
 
@@ -70,6 +71,9 @@ _META_TOOL_NAMES = frozenset({_META_TOOL_APPROVE, _META_TOOL_DENY})
 # Default escalation timeout (seconds)
 _DEFAULT_ESCALATION_TIMEOUT = 300  # 5 minutes
 
+# parent_receipts element format (spec 2.12 / receipt schema): 64-hex SHA-256
+_FULL_FINGERPRINT_RE = re.compile(r"[a-f0-9]{64}")
+
 # Circuit breaker threshold — consecutive connection failures before
 # marking the downstream as unhealthy
 _CIRCUIT_BREAKER_THRESHOLD = 3
@@ -80,6 +84,18 @@ _DEFAULT_CIRCUIT_BREAKER_COOLDOWN = 60.0
 
 # Valid redaction modes
 _VALID_REDACTION_MODES = frozenset({"hash_only", "pattern_redact"})
+
+
+class _PersistOutcome(enum.Enum):
+    """Result of :meth:`SannaGateway._persist_receipt`.
+
+    ``SINK_NOT_STORED`` follows the ReceiptSink contract: a sink under a
+    nonfatal failure policy (LOG_AND_CONTINUE / BUFFER_AND_RETRY) reports a
+    failed ``SinkResult``; under RAISE it raises, which is ``FAILED``.
+    """
+    STORED = "stored"            # stored, or no persistence configured
+    SINK_NOT_STORED = "sink_not_stored"
+    FAILED = "failed"
 
 
 
@@ -168,6 +184,7 @@ class PendingEscalation:
     server_name: str
     reason: str
     created_at: str  # ISO 8601
+    # Lookup/extension ID (UUID) of the escalation receipt.
     escalation_receipt_id: str = ""
     token_hash: str = ""  # SHA-256 of the HMAC approval token
     status: str = "pending"  # pending | approved | failed
@@ -175,6 +192,12 @@ class PendingEscalation:
     override_detail: str = ""
     issued_at: int = 0  # epoch seconds (int, not float) for HMAC re-derivation
     args_digest: str = ""  # SHA-256 hex of canonical arguments for HMAC re-derivation
+    # full_fingerprint of the escalation receipt.  This — not the
+    # escalation_receipt_id UUID — is the parent_receipts link for the final
+    # resolution receipt (spec Section 2.12).  Empty for entries persisted by
+    # older SDK versions.  Appended last to keep positional construction
+    # compatible.
+    escalation_receipt_fingerprint: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a JSON-safe dict for disk persistence."""
@@ -187,6 +210,9 @@ class PendingEscalation:
             "reason": self.reason,
             "created_at": self.created_at,
             "escalation_receipt_id": self.escalation_receipt_id,
+            "escalation_receipt_fingerprint": (
+                self.escalation_receipt_fingerprint
+            ),
             "token_hash": self.token_hash,
             "status": self.status,
             "override_reason": self.override_reason,
@@ -207,6 +233,9 @@ class PendingEscalation:
             reason=data.get("reason", ""),
             created_at=data["created_at"],
             escalation_receipt_id=data.get("escalation_receipt_id", ""),
+            escalation_receipt_fingerprint=data.get(
+                "escalation_receipt_fingerprint", "",
+            ),
             token_hash=data.get("token_hash", ""),
             status=data.get("status", "pending"),
             override_reason=data.get("override_reason", ""),
@@ -413,6 +442,16 @@ class EscalationStore:
         if not isinstance(args_digest, str):
             logger.warning(
                 "Skipping escalation %s: 'args_digest' is not a string",
+                eid,
+            )
+            return False
+
+        # escalation_receipt_fingerprint must be a string when present
+        # (absent in records persisted by older SDK versions — still valid).
+        if not isinstance(data.get("escalation_receipt_fingerprint", ""), str):
+            logger.warning(
+                "Skipping escalation %s: 'escalation_receipt_fingerprint' "
+                "is not a string",
                 eid,
             )
             return False
@@ -734,6 +773,33 @@ class EscalationStore:
             entry = self._pending.get(escalation_id)
             if entry is not None:
                 entry.status = status
+                await self._save_to_disk_async()
+            return entry
+
+    async def record_escalation_receipt_async(
+        self,
+        escalation_id: str,
+        receipt_id: str,
+        full_fingerprint: str,
+        token_hash: str | None = None,
+    ) -> PendingEscalation | None:
+        """Bind the issued escalation receipt to its pending entry and persist.
+
+        Call only after the escalation receipt itself has been stored, so
+        a persisted link never points at a parent that was not written.
+        ``receipt_id`` is kept as the lookup/extension ID;
+        ``full_fingerprint`` is the parent_receipts link used by the final
+        resolution receipt, so it must survive a gateway restart.
+        Returns ``None`` if the entry no longer exists; persistence
+        errors propagate to the caller.
+        """
+        async with self._lock:
+            entry = self._pending.get(escalation_id)
+            if entry is not None:
+                entry.escalation_receipt_id = receipt_id
+                entry.escalation_receipt_fingerprint = full_fingerprint
+                if token_hash is not None:
+                    entry.token_hash = token_hash
                 await self._save_to_disk_async()
             return entry
 
@@ -2138,8 +2204,14 @@ class SannaGateway:
 
     # -- receipt persistence (Block F) ---------------------------------------
 
-    def _persist_receipt(self, receipt: dict) -> None:
+    def _persist_receipt(self, receipt: dict) -> _PersistOutcome:
         """Write receipt JSON to the receipt store directory or sink.
+
+        Returns ``STORED`` when stored (or when no persistence is
+        configured), ``SINK_NOT_STORED`` when the sink returned a failed
+        ``SinkResult`` (its nonfatal failure policy), and ``FAILED`` when the
+        sink raised or the receipt store write failed.  Failures are
+        logged, not raised.
 
         v1.0.0: If a ReceiptSink is configured, uses the sink instead
         of direct filesystem writes. Falls back to filesystem for
@@ -2163,14 +2235,21 @@ class SannaGateway:
         # v1.0.0: Use ReceiptSink if configured
         if getattr(self, "_sink", None) is not None:
             try:
-                self._sink.store(receipt)
-                logger.debug("Receipt persisted via sink")
+                result = self._sink.store(receipt)
             except Exception as e:  # Broad catch: sink persistence must not block receipt generation
                 logger.error("Sink persistence failed: %s", e)
-            return
+                return _PersistOutcome.FAILED
+            if getattr(result, "ok", True) is False:
+                logger.error(
+                    "Sink persistence failed: %s",
+                    getattr(result, "errors", ()),
+                )
+                return _PersistOutcome.SINK_NOT_STORED
+            logger.debug("Receipt persisted via sink")
+            return _PersistOutcome.STORED
 
         if not self._receipt_store_path:
-            return
+            return _PersistOutcome.STORED
 
         from sanna.utils.safe_io import atomic_write_sync, ensure_secure_dir
 
@@ -2204,6 +2283,7 @@ class SannaGateway:
                     "Failed to persist redacted receipt %s: %s",
                     redacted_filename, e,
                 )
+                return _PersistOutcome.FAILED
         else:
             # No redaction — persist the original signed receipt
             filename = f"{safe_ts}_{receipt_id}.json"
@@ -2217,11 +2297,18 @@ class SannaGateway:
                 logger.info("Receipt persisted: %s", filename)
             except OSError as e:
                 logger.error("Failed to persist receipt %s: %s", filename, e)
+                return _PersistOutcome.FAILED
+        return _PersistOutcome.STORED
 
-    async def _persist_receipt_async(self, receipt: dict) -> None:
-        """Offload receipt persistence to thread pool to avoid blocking."""
+    async def _persist_receipt_async(self, receipt: dict) -> _PersistOutcome:
+        """Offload receipt persistence to thread pool to avoid blocking.
+
+        Returns the :meth:`_persist_receipt` outcome.
+        """
         loop = _asyncio.get_running_loop()
-        await loop.run_in_executor(None, self._persist_receipt, receipt)
+        return await loop.run_in_executor(
+            None, self._persist_receipt, receipt,
+        )
 
     async def _emit_session_manifest(
         self, tool_list: list[types.Tool],
@@ -2845,11 +2932,11 @@ class SannaGateway:
                 isError=True,
             )
 
-        # 2. Compute and emit approval token (out-of-band via stderr)
+        # 2. Compute approval token.  It is delivered (out-of-band) only
+        # after the escalation receipt and its link are persisted (step 4).
+        token: str | None = None
         if self._require_approval_token:
             token = self._compute_approval_token(entry)
-            entry.token_hash = self._hash_token(token)
-            await self._deliver_token_async(entry, token)
             instruction = (
                 "Approval token required. The user must provide "
                 "the approval token displayed in the gateway terminal."
@@ -2896,11 +2983,77 @@ class SannaGateway:
             reasoning_evaluation=reasoning_evaluation,
         )
 
-        entry.escalation_receipt_id = receipt["receipt_id"]
+        # 4. Store the parent (escalation) receipt first, then persist the
+        # link on the pending entry so the final receipt can chain to it
+        # after a restart.  A sink that reports a failed SinkResult is
+        # honoring its nonfatal failure policy (LOG_AND_CONTINUE /
+        # BUFFER_AND_RETRY): proceed, but record no parent fingerprint so
+        # the final receipt never chains to a receipt that was not stored.
+        # A raising sink, a failed receipt-store write, or a failed link
+        # discards the pending entry and withholds the token.
         self._last_receipt = receipt
-        await self._persist_receipt_async(receipt)
+        try:
+            outcome = await self._persist_receipt_async(receipt)
+        except Exception:  # Broad catch: fail closed on any storage error
+            logger.exception("Escalation receipt persistence raised")
+            outcome = _PersistOutcome.FAILED
 
-        # 4. Return structured escalation result
+        linked = None
+        if outcome is not _PersistOutcome.FAILED:
+            parent_fingerprint = receipt.get("full_fingerprint", "")
+            if outcome is _PersistOutcome.SINK_NOT_STORED:
+                logger.warning(
+                    "Escalation receipt %s for %s was not stored by the "
+                    "receipt sink; continuing per the sink's failure "
+                    "policy. Its resolution receipt will carry no "
+                    "parent_receipts.",
+                    receipt.get("receipt_id"), entry.escalation_id,
+                )
+                parent_fingerprint = ""
+            try:
+                linked = await (
+                    self._escalation_store.record_escalation_receipt_async(
+                        entry.escalation_id,
+                        receipt["receipt_id"],
+                        parent_fingerprint,
+                        token_hash=(
+                            self._hash_token(token)
+                            if token is not None else None
+                        ),
+                    )
+                )
+            except Exception:  # Broad catch: fail closed on any storage error
+                logger.exception(
+                    "Persisting escalation link for %s failed",
+                    entry.escalation_id,
+                )
+
+        if linked is None:
+            try:
+                await self._escalation_store.remove_async(entry.escalation_id)
+            except Exception:  # Broad catch: still report the failure
+                logger.exception(
+                    "Removing unlinked escalation %s failed",
+                    entry.escalation_id,
+                )
+            return types.CallToolResult(
+                content=[types.TextContent(
+                    type="text",
+                    text=json.dumps({
+                        "error": "ESCALATION_PERSIST_FAILED",
+                        "detail": (
+                            "The escalation receipt or its link could not "
+                            "be stored; the escalation was not created."
+                        ),
+                    }),
+                )],
+                isError=True,
+            )
+
+        if token is not None:
+            await self._deliver_token_async(entry, token)
+
+        # 5. Return structured escalation result
         return types.CallToolResult(
             content=[types.TextContent(
                 type="text", text=result_text,
@@ -3180,6 +3333,9 @@ class SannaGateway:
                             invariants_scope="full",
                             escalation_id=escalation_id,
                             escalation_receipt_id=entry.escalation_receipt_id,
+                            escalation_receipt_fingerprint=(
+                                entry.escalation_receipt_fingerprint
+                            ),
                             escalation_resolution="denied_by_reasoning",
                             server_name=entry.server_name,
                             reasoning_evaluation=reasoning_evaluation,
@@ -3259,6 +3415,7 @@ class SannaGateway:
             invariants_scope="full",
             escalation_id=escalation_id,
             escalation_receipt_id=entry.escalation_receipt_id,
+            escalation_receipt_fingerprint=entry.escalation_receipt_fingerprint,
             escalation_resolution="approved",
             approval_method=approval_method,
             token_hash=token_hash_for_receipt,
@@ -3316,6 +3473,7 @@ class SannaGateway:
             enforcement=enforcement_obj,
             escalation_id=entry.escalation_id,
             escalation_receipt_id=entry.escalation_receipt_id or None,
+            escalation_receipt_fingerprint=entry.escalation_receipt_fingerprint,
             escalation_resolution="denied_by_policy",
             server_name=entry.server_name,
         )
@@ -3434,6 +3592,7 @@ class SannaGateway:
             enforcement=enforcement_obj,
             escalation_id=escalation_id,
             escalation_receipt_id=entry.escalation_receipt_id,
+            escalation_receipt_fingerprint=entry.escalation_receipt_fingerprint,
             escalation_resolution="denied",
             server_name=entry.server_name,
         )
@@ -3530,6 +3689,7 @@ class SannaGateway:
         enforcement: Any = None,
         escalation_id: str | None = None,
         escalation_receipt_id: str | None = None,
+        escalation_receipt_fingerprint: str | None = None,
         escalation_resolution: str | None = None,
         approval_method: str | None = None,
         token_hash: str | None = None,
@@ -3677,9 +3837,26 @@ class SannaGateway:
 
         # PY10: Receipt chaining — link to prior receipt if available
         parent_receipts_list = None
-        if escalation_receipt_id:
-            # Escalation approval: chain to the escalation receipt
-            parent_receipts_list = [escalation_receipt_id]
+        if escalation_resolution is not None:
+            # Escalation resolution: chain ONLY to the original escalation
+            # receipt's full_fingerprint (spec 2.12; the receipt_id UUID is
+            # a lookup/extension ID, not a parent link).  Pending entries
+            # persisted by older SDKs carry no fingerprint — emit no parent
+            # rather than an unrelated latest fingerprint.
+            if (
+                isinstance(escalation_receipt_fingerprint, str)
+                and _FULL_FINGERPRINT_RE.fullmatch(
+                    escalation_receipt_fingerprint,
+                )
+            ):
+                parent_receipts_list = [escalation_receipt_fingerprint]
+            else:
+                logger.warning(
+                    "Escalation %s has no recorded escalation receipt "
+                    "fingerprint; resolution receipt emitted without "
+                    "parent_receipts",
+                    escalation_id,
+                )
         elif self._last_receipt_fingerprint:
             parent_receipts_list = [self._last_receipt_fingerprint]
 
