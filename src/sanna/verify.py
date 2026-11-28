@@ -1907,6 +1907,18 @@ def verify_receipt(
     )
 
 
+class DuplicateReceiptIdError(ValueError):
+    """A receipt set contains repeated receipt_id values (see verify_receipt_set)."""
+
+    def __init__(self, duplicate_ids: list):
+        self.duplicate_ids = list(duplicate_ids)
+        super().__init__(
+            "Receipt set contains duplicate receipt_id values "
+            f"({', '.join(repr(d) for d in self.duplicate_ids)}); per-receipt results "
+            "cannot be reported unambiguously"
+        )
+
+
 def verify_receipt_set(
     receipts: list[dict],
     schema: dict | None = None,
@@ -1945,6 +1957,10 @@ def verify_receipt_set(
     Returns:
         Mapping from receipt_id to VerificationResult. Each result includes
         any cross-receipt checks merged into its checks list.
+
+    Raises:
+        DuplicateReceiptIdError: Two or more receipts share a receipt_id, so
+            per-receipt results cannot be reported unambiguously.
     """
     from .verify_manifest import verify_invocation_anomaly_receipt
 
@@ -1955,6 +1971,18 @@ def verify_receipt_set(
         )
     if public_key_path is not None and public_key_pem is not None:
         raise ValueError("Cannot specify both public_key_path and public_key_pem")
+
+    # Results are keyed by receipt_id; a repeated id would overwrite one
+    # member's result with another's, so reject the ambiguous input.
+    seen_ids: set = set()
+    duplicate_ids: list = []
+    for r in receipts:
+        rid = r.get("receipt_id", "")
+        if rid in seen_ids and rid not in duplicate_ids:
+            duplicate_ids.append(rid)
+        seen_ids.add(rid)
+    if duplicate_ids:
+        raise DuplicateReceiptIdError(duplicate_ids)
 
     if schema is None:
         schema = load_schema()

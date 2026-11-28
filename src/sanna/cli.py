@@ -14,7 +14,9 @@ from pathlib import Path
 
 from .receipt import generate_receipt, receipt_to_dict, SannaReceipt, TOOL_VERSION
 from .utils.safe_json import safe_json_load, safe_json_loads
-from .verify import verify_receipt, verify_receipt_set, load_schema, VerificationResult
+from .verify import (
+    verify_receipt, verify_receipt_set, load_schema, VerificationResult, DuplicateReceiptIdError,
+)
 
 
 # =============================================================================
@@ -623,24 +625,6 @@ def _main_verify_receipt_set(args) -> int:
         print(f"Error: Schema not found: {e}", file=sys.stderr)
         return 5
 
-    # Results are keyed by receipt_id; a repeated id would hide a member's
-    # outcome behind another's, so per-member reporting would be ambiguous.
-    seen_ids: set = set()
-    duplicate_ids = []
-    for r in receipts:
-        rid = r.get("receipt_id", "")
-        if rid in seen_ids and rid not in duplicate_ids:
-            duplicate_ids.append(rid)
-        seen_ids.add(rid)
-    if duplicate_ids:
-        print(
-            "Error: Receipt set contains duplicate receipt_id values "
-            f"({', '.join(repr(d) for d in duplicate_ids)}); per-receipt results "
-            "cannot be reported unambiguously",
-            file=sys.stderr,
-        )
-        return 5
-
     try:
         results = verify_receipt_set(
             receipts, schema=schema,
@@ -649,6 +633,9 @@ def _main_verify_receipt_set(args) -> int:
             constitution_public_key_path=args.constitution_public_key,
             approver_public_key_path=args.approver_public_key,
         )
+    except DuplicateReceiptIdError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 5
     except (OSError, ValueError) as e:
         print(f"Error: Receipt set verification failed: {e}", file=sys.stderr)
         return 5

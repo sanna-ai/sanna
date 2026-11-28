@@ -313,3 +313,14 @@ def test_verify_receipt_set_api_trusted_key(keys):
     # The reserved placeholder is rejected rather than silently ignored.
     with pytest.raises(ValueError, match="public_key_path"):
         verify_receipt_set([signed], schema=load_schema(), public_key=keys["signer"][1])
+
+
+def test_verify_receipt_set_api_rejects_duplicate_receipt_id(keys):
+    from sanna.verify import DuplicateReceiptIdError, load_schema, verify_receipt_set
+
+    signed = _receipt(keys)
+    with pytest.raises(DuplicateReceiptIdError, match="duplicate receipt_id") as excinfo:
+        verify_receipt_set(
+            [signed, signed], schema=load_schema(), public_key_path=keys["signer"][1],
+        )
+    assert excinfo.value.duplicate_ids == [signed["receipt_id"]]
