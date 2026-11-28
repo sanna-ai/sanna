@@ -17,7 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass, field, asdict, is_dataclass
+from dataclasses import dataclass, field, asdict, is_dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -1751,55 +1751,24 @@ def sign_constitution(
 
     prov_signature = None
 
+    # dataclasses.replace copies every field (cli_permissions, api_permissions,
+    # composition, ...) so no authored policy is dropped from the signed
+    # material or the returned object.
     if private_key_path is not None:
         from .crypto import sign_constitution_full
         # Build a constitution with policy_hash set but no signature yet,
         # so sign_constitution_full can build the signable dict.
-        pre_signed = Constitution(
-            schema_version=constitution.schema_version,
-            identity=constitution.identity,
-            provenance=Provenance(
-                authored_by=constitution.provenance.authored_by,
-                approved_by=constitution.provenance.approved_by,
-                approval_date=constitution.provenance.approval_date,
-                approval_method=constitution.provenance.approval_method,
-                change_history=constitution.provenance.change_history,
-                signature=None,  # will be filled in by sign_constitution_full
-            ),
-            boundaries=constitution.boundaries,
-            trust_tiers=constitution.trust_tiers,
-            halt_conditions=constitution.halt_conditions,
-            invariants=constitution.invariants,
+        pre_signed = replace(
+            constitution,
+            provenance=replace(constitution.provenance, signature=None),
             policy_hash=policy_hash,
-            authority_boundaries=constitution.authority_boundaries,
-            trusted_sources=constitution.trusted_sources,
-            approval=constitution.approval,
-            version=constitution.version,
-            reasoning=constitution.reasoning,
         )
         prov_signature = sign_constitution_full(pre_signed, private_key_path, signed_by=signed_by, signing_version=signing_version)
 
-    return Constitution(
-        schema_version=constitution.schema_version,
-        identity=constitution.identity,
-        provenance=Provenance(
-            authored_by=constitution.provenance.authored_by,
-            approved_by=constitution.provenance.approved_by,
-            approval_date=constitution.provenance.approval_date,
-            approval_method=constitution.provenance.approval_method,
-            change_history=constitution.provenance.change_history,
-            signature=prov_signature,
-        ),
-        boundaries=constitution.boundaries,
-        trust_tiers=constitution.trust_tiers,
-        halt_conditions=constitution.halt_conditions,
-        invariants=constitution.invariants,
+    return replace(
+        constitution,
+        provenance=replace(constitution.provenance, signature=prov_signature),
         policy_hash=policy_hash,
-        authority_boundaries=constitution.authority_boundaries,
-        trusted_sources=constitution.trusted_sources,
-        approval=constitution.approval,
-        version=constitution.version,
-        reasoning=constitution.reasoning,
     )
 
 
@@ -2082,22 +2051,9 @@ def approve_constitution(
     # 9. Create/replace approval chain
     approval_chain = ApprovalChain(records=[record])
 
-    # 10. Build updated constitution with approval
-    updated = Constitution(
-        schema_version=constitution.schema_version,
-        identity=constitution.identity,
-        provenance=constitution.provenance,
-        boundaries=constitution.boundaries,
-        trust_tiers=constitution.trust_tiers,
-        halt_conditions=constitution.halt_conditions,
-        invariants=constitution.invariants,
-        policy_hash=constitution.policy_hash,
-        authority_boundaries=constitution.authority_boundaries,
-        trusted_sources=constitution.trusted_sources,
-        approval=approval_chain,
-        version=constitution.version,
-        reasoning=constitution.reasoning,
-    )
+    # 10. Build updated constitution with approval (all other fields,
+    # including cli/api permissions and composition, carried over as-is)
+    updated = replace(constitution, approval=approval_chain)
 
     # 11. Write back
     save_constitution(updated, constitution_path)
@@ -2286,6 +2242,19 @@ def validate_against_schema(data: dict) -> list[str]:
     return errors
 
 
+def _asdict_omit_none(obj, optional_keys: tuple[str, ...]) -> dict:
+    """``asdict`` that drops the given keys when their value is None.
+
+    Only use for keys whose parse default is None, so omission and an
+    explicit null reload identically.
+    """
+    d = asdict(obj)
+    for key in optional_keys:
+        if d.get(key) is None:
+            d.pop(key, None)
+    return d
+
+
 def constitution_to_dict(constitution: Constitution) -> dict:
     """Serialize for YAML/JSON output.
 
@@ -2334,15 +2303,54 @@ def constitution_to_dict(constitution: Constitution) -> dict:
         }
         if ab.escalation_visibility != "visible":
             ab_out["escalation_visibility"] = ab.escalation_visibility
+        # SAN-397: mirror the signed/hashed form — emit only when non-default
+        # (absent and all-false parse to the same AnomalyTracking()).
+        if ab.anomaly_tracking.cli or ab.anomaly_tracking.http:
+            ab_out["anomaly_tracking"] = {
+                "cli": ab.anomaly_tracking.cli,
+                "http": ab.anomaly_tracking.http,
+            }
         result["authority_boundaries"] = ab_out
         result["escalation_targets"] = {"default": ab.default_escalation}
 
+    # The v2 signed form includes composition whenever the section is present
+    # (even at its default), so a present section must be written back even
+    # when escalation_visibility == "visible"; dropping it breaks the signature.
     if constitution.composition is not None:
-        comp_out: dict = {}
-        if constitution.composition.escalation_visibility != "visible":
-            comp_out["escalation_visibility"] = constitution.composition.escalation_visibility
-        if comp_out:
-            result["composition"] = comp_out
+        result["composition"] = {
+            "escalation_visibility": constitution.composition.escalation_visibility,
+        }
+
+    # CLI / API permissions (v1.2+). Optional fields whose parse default is
+    # None are omitted when None; fields with a non-None parse default
+    # (argv_pattern, description, methods) are always written so an explicit
+    # null round-trips unchanged.
+    if constitution.cli_permissions is not None:
+        cp = constitution.cli_permissions
+        result["cli_permissions"] = {
+            "mode": cp.mode,
+            "justification_required": cp.justification_required,
+            "inspect_scripts": cp.inspect_scripts,
+            "commands": [
+                _asdict_omit_none(cmd, ("escalation_target",)) for cmd in cp.commands
+            ],
+            "invariants": [
+                _asdict_omit_none(inv, ("pattern", "condition")) for inv in cp.invariants
+            ],
+        }
+
+    if constitution.api_permissions is not None:
+        ap = constitution.api_permissions
+        result["api_permissions"] = {
+            "mode": ap.mode,
+            "justification_required": ap.justification_required,
+            "endpoints": [
+                _asdict_omit_none(ep, ("escalation_target",)) for ep in ap.endpoints
+            ],
+            "invariants": [
+                _asdict_omit_none(inv, ("pattern",)) for inv in ap.invariants
+            ],
+        }
 
     if constitution.trusted_sources is not None:
         result["trusted_sources"] = asdict(constitution.trusted_sources)

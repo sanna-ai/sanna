@@ -277,7 +277,7 @@ def sign_constitution_full(
     signer metadata.  Only provenance.signature.value is excluded
     (set to "").
     """
-    from .constitution import ConstitutionSignature, constitution_to_signable_dict, Provenance
+    from .constitution import ConstitutionSignature, constitution_to_signable_dict
 
     private_key = load_private_key(private_key_path)
     public_key = private_key.public_key()
@@ -293,28 +293,13 @@ def sign_constitution_full(
         scheme=f"constitution_sig_v{signing_version}",
     )
 
-    # Attach placeholder to constitution's provenance for signable dict
-    from .constitution import Constitution
-    signing_constitution = Constitution(
-        schema_version=constitution.schema_version,
-        identity=constitution.identity,
-        provenance=Provenance(
-            authored_by=constitution.provenance.authored_by,
-            approved_by=constitution.provenance.approved_by,
-            approval_date=constitution.provenance.approval_date,
-            approval_method=constitution.provenance.approval_method,
-            change_history=constitution.provenance.change_history,
-            signature=placeholder_sig,
-        ),
-        boundaries=constitution.boundaries,
-        trust_tiers=constitution.trust_tiers,
-        halt_conditions=constitution.halt_conditions,
-        invariants=constitution.invariants,
-        policy_hash=constitution.policy_hash,
-        authority_boundaries=constitution.authority_boundaries,
-        trusted_sources=constitution.trusted_sources,
-        version=getattr(constitution, "version", "1.0"),
-        reasoning=getattr(constitution, "reasoning", None),
+    # Attach placeholder to constitution's provenance for signable dict.
+    # dataclasses.replace keeps every policy field (cli_permissions,
+    # api_permissions, composition, ...) in the signed material.
+    import dataclasses
+    signing_constitution = dataclasses.replace(
+        constitution,
+        provenance=dataclasses.replace(constitution.provenance, signature=placeholder_sig),
     )
 
     signable_dict = constitution_to_signable_dict(signing_constitution, signing_version=signing_version)
