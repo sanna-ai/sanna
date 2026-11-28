@@ -315,6 +315,112 @@ class TestR5:
         result = check_r5_tamper_evident([])
         assert result.status == "PASS"
 
+    def test_signed_fixtures_authenticate_with_published_key(self):
+        """Published fixtures carry receipt_signature.signature (the signer's
+        shape) and are signed by the published test-author key."""
+        names = ["full-featured", "fail-halted", "pass-single-check"]
+        paths = [FIXTURES_DIR / f"{n}.json" for n in names]
+        pub = FIXTURES_DIR.parent / "keypairs" / "test-author.pub"
+        if not pub.exists() or not all(p.exists() for p in paths):
+            pytest.skip("Fixtures not available")
+        receipts = [json.loads(p.read_text()) for p in paths]
+        result = check_r5_tamper_evident(receipts, public_key_path=str(pub))
+        assert result.status == "PASS", result.evidence
+        assert result.message == "All 3 receipt(s) have valid fingerprints and signatures"
+        assert result.detail["signature_authenticated"] == 3
+        assert result.detail["unsigned"] == 0
+
+    def test_no_public_key_reports_signed_as_not_authenticated(self):
+        fixture = FIXTURES_DIR / "full-featured.json"
+        if not fixture.exists():
+            pytest.skip("Fixture not available")
+        result = check_r5_tamper_evident([json.loads(fixture.read_text())])
+        assert result.status == "PASS"
+        assert "1 signed receipt(s) not authenticated (no public key provided)" in result.message
+        assert result.detail["key_provided"] is False
+        assert result.detail["signature_unverified"] == 1
+        assert result.detail["signature_authenticated"] == 0
+
+
+def _fresh_receipt(signer_key=None):
+    """Normal cv=10 emission, genuinely signed via sign_receipt when a key is given."""
+    from sanna.crypto import sign_receipt
+    from sanna.receipt import generate_receipt, receipt_to_dict
+
+    trace = {
+        "correlation_id": "aarm-r5-test",
+        "observations": [],
+        "output": {"final_answer": "The weather report is sunny."},
+        "input": "What is the weather report?",
+    }
+    receipt = receipt_to_dict(generate_receipt(
+        trace,
+        invariants_scope="full",
+        enforcement_surface="gateway",
+        agent_identity={"agent_session_id": "aarm-r5-session"},
+    ))
+    receipt.pop("receipt_signature", None)
+    if signer_key is not None:
+        receipt = sign_receipt(receipt, signer_key, signed_by="aarm-r5-test")
+    return receipt
+
+
+class TestR5MixedEvidence:
+    @pytest.fixture
+    def keys(self, tmp_path):
+        from sanna.crypto import generate_keypair
+        pairs = {}
+        for label in ("signer", "other"):
+            priv, pub = generate_keypair(tmp_path / label)
+            pairs[label] = (str(priv), str(pub))
+        return pairs
+
+    def test_mixed_with_trusted_key_counts_separately(self, keys):
+        receipts = [
+            _fresh_receipt(keys["signer"][0]),
+            _fresh_receipt(keys["signer"][0]),
+            _fresh_receipt(),
+        ]
+        result = check_r5_tamper_evident(receipts, public_key_path=keys["signer"][1])
+        assert result.status == "PASS", result.evidence
+        assert "and signatures" not in result.message
+        assert "2 signature(s) authenticated against the provided public key" in result.message
+        assert "1 unsigned receipt(s)" in result.message
+        assert result.detail == {
+            "key_provided": True,
+            "fingerprint_failed": 0,
+            "signature_authenticated": 2,
+            "signature_failed": 0,
+            "signature_unverified": 0,
+            "unsigned": 1,
+        }
+
+    def test_mixed_without_key(self, keys):
+        receipts = [_fresh_receipt(keys["signer"][0]), _fresh_receipt()]
+        result = check_r5_tamper_evident(receipts)
+        assert result.status == "PASS"
+        assert "signatures" not in result.message
+        assert result.detail["signature_unverified"] == 1
+        assert result.detail["unsigned"] == 1
+
+    def test_signed_with_different_key_fails(self, keys):
+        receipts = [_fresh_receipt(keys["signer"][0]), _fresh_receipt()]
+        result = check_r5_tamper_evident(receipts, public_key_path=keys["other"][1])
+        assert result.status == "FAIL"
+        assert result.evidence[0]["issue"] == "signature verification failed"
+        assert result.detail["signature_failed"] == 1
+        assert result.detail["unsigned"] == 1
+
+    def test_report_json_carries_r5_detail_only(self, keys):
+        report = aggregate_aarm_report(
+            [_fresh_receipt(keys["signer"][0]), _fresh_receipt()],
+            public_key_path=keys["signer"][1],
+        )
+        checks = report.to_dict()["checks"]
+        r5 = next(c for c in checks if c["requirement"] == "R5")
+        assert r5["detail"]["signature_authenticated"] == 1
+        assert all("detail" not in c for c in checks if c["requirement"] != "R5")
+
 
 # ---------------------------------------------------------------------------
 # R6: Identity Binding
