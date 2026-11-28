@@ -527,7 +527,7 @@ def _is_redaction_marker(value: object) -> bool:
     if value.get("__redacted__") is not True:
         return False
     oh = value.get("original_hash", "")
-    return bool(re.match(r"^[a-f0-9]{64}$", oh))
+    return isinstance(oh, str) and re.fullmatch(r"[a-f0-9]{64}", oh) is not None
 
 
 def _collect_redacted_fields(inputs: dict, outputs: dict) -> list[str]:
@@ -540,6 +540,31 @@ def _collect_redacted_fields(inputs: dict, outputs: dict) -> list[str]:
     if _is_redaction_marker((outputs or {}).get("response")):
         paths.append("outputs.response")
     return paths
+
+
+# Known receipt slots that may carry a spec section 2.11.1 marker. The first two
+# are the canonical (Python emitter) slots; the last two are the TypeScript
+# gateway slots. Order is the deterministic error-reporting order.
+_CANONICAL_REDACTION_SLOTS: tuple[str, ...] = ("inputs.context", "outputs.response")
+_GATEWAY_REDACTION_SLOTS: tuple[str, ...] = _CANONICAL_REDACTION_SLOTS + (
+    "inputs.args",
+    "outputs.content",
+)
+
+
+def _declared_redacted_fields(receipt: dict) -> frozenset[str] | None:
+    """Return the ``redacted_fields`` declaration, or ``None`` if absent/malformed.
+
+    ``None`` selects the historical canonical-slot rule. Malformed metadata
+    (not a list, or a non-string entry) is rejected by schema validation in
+    ``verify_receipt``; here it simply cannot establish redaction.
+    """
+    declared = receipt.get("redacted_fields")
+    if not isinstance(declared, list):
+        return None
+    if not all(isinstance(p, str) for p in declared):
+        return None
+    return frozenset(declared)
 
 
 def _check_gateway_redaction_markers_correct(receipt: dict) -> list[str]:
@@ -561,10 +586,24 @@ def _check_gateway_redaction_markers_correct(receipt: dict) -> list[str]:
        marker. Claim/state mismatch the other direction (markers present without
        a corresponding metadata claim).
 
-    Scope note: only ``inputs.context`` and ``outputs.response`` are checked. This
-    matches the emission-side scope of ``sanna.redaction._apply_redaction_markers``
-    which only writes markers to those two fields. If future spec changes extend
-    the redactable-field set, this function must be updated in lockstep. The
+    Scope note: when ``redacted_fields`` is absent or malformed, only
+    ``inputs.context`` and ``outputs.response`` are checked (the historical
+    rule above, matching ``sanna.redaction._apply_redaction_markers``).
+
+    When ``redacted_fields`` is a list of strings it is a declaration that must
+    be truthful against the known gateway slots ``inputs.context``,
+    ``outputs.response``, ``inputs.args`` and ``outputs.content`` (the latter two
+    are emitted by the TypeScript gateway):
+
+    - ``content_mode='redacted'``: every declared path must be a known slot
+      holding a valid marker, and at least one known slot must be declared.
+      Unknown paths never establish redaction and are rejected. Undeclared
+      slots are not inspected: a selective redaction leaves an unselected
+      slot raw, even if its ordinary payload resembles a marker.
+    - ``content_mode='full'``: a non-empty declaration is a claim/state mismatch.
+
+    If future spec changes extend the redactable-field set, this function must
+    be updated in lockstep. The
     parallel SAN-406 helper at ``verify_manifest._check_redaction_markers_correct``
     handles a different scope (com.sanna.manifest / com.sanna.anomaly redaction,
     spec sections 2.14 and 2.22.5); the two functions are complementary.
@@ -578,8 +617,12 @@ def _check_gateway_redaction_markers_correct(receipt: dict) -> list[str]:
     """
     errors: list[str] = []
     content_mode = receipt.get("content_mode")
-    inputs = receipt.get("inputs") or {}
-    outputs = receipt.get("outputs") or {}
+    inputs = receipt.get("inputs")
+    outputs = receipt.get("outputs")
+    if not isinstance(inputs, dict):
+        inputs = {}
+    if not isinstance(outputs, dict):
+        outputs = {}
     ctx = inputs.get("context")
     resp = outputs.get("response")
 
@@ -591,7 +634,47 @@ def _check_gateway_redaction_markers_correct(receipt: dict) -> list[str]:
     ctx_is_valid_marker = ctx_is_marker_attempt and _is_redaction_marker(ctx)
     resp_is_valid_marker = resp_is_marker_attempt and _is_redaction_marker(resp)
 
-    if content_mode == "redacted":
+    declared = (
+        _declared_redacted_fields(receipt)
+        if content_mode in ("redacted", "full")
+        else None
+    )
+
+    if content_mode == "redacted" and declared is not None:
+        known = set(_GATEWAY_REDACTION_SLOTS)
+        unknown = sorted(declared - known)
+        if unknown:
+            errors.append(
+                "REDACTION_CLAIM_WITHOUT_MARKER: redacted_fields declares "
+                f"unsupported path(s) {unknown}; only "
+                f"{', '.join(_GATEWAY_REDACTION_SLOTS)} can carry spec section "
+                "2.11.1 markers"
+            )
+        if not (declared & known):
+            errors.append(
+                "REDACTION_CLAIM_WITHOUT_MARKER: content_mode='redacted' is "
+                "claimed but redacted_fields declares no known slot containing "
+                "a valid spec section 2.11.1 marker"
+            )
+        # Only declared slots are inspected: a selective redaction leaves an
+        # unselected slot raw, even if its payload happens to look like a marker.
+        for path in _GATEWAY_REDACTION_SLOTS:
+            if path not in declared:
+                continue
+            section, key = path.split(".")
+            value = (inputs if section == "inputs" else outputs).get(key)
+            if not _is_marker_attempt(value):
+                errors.append(
+                    f"REDACTION_CLAIM_WITHOUT_MARKER: redacted_fields declares "
+                    f"{path} but it does not contain a spec section 2.11.1 marker"
+                )
+            elif not _is_redaction_marker(value):
+                errors.append(
+                    f"REDACTION_CLAIM_WITHOUT_MARKER: {path} marker is "
+                    "malformed (missing or invalid original_hash; expected "
+                    "64-char lowercase hex)"
+                )
+    elif content_mode == "redacted":
         if not (ctx_is_valid_marker or resp_is_valid_marker):
             errors.append(
                 "REDACTION_CLAIM_WITHOUT_MARKER: content_mode='redacted' is "
@@ -617,8 +700,67 @@ def _check_gateway_redaction_markers_correct(receipt: dict) -> list[str]:
                 "but inputs/outputs contain spec section 2.11.1 markers "
                 "(claim/state mismatch)"
             )
+        if declared:
+            errors.append(
+                "REDACTION_CLAIM_WITHOUT_MARKER: content_mode='full' is claimed "
+                "but redacted_fields declares redacted paths (claim/state mismatch)"
+            )
 
     return errors
+
+
+_NON_CALL_EVENT_TYPES = frozenset({
+    "session_manifest",
+    "invocation_anomaly",
+    "cli_invocation_anomaly",
+    "api_invocation_anomaly",
+})
+
+
+def _is_hashes_only_gateway_call(receipt: dict) -> bool:
+    """Return ``True`` for a gateway tool-call receipt labeled ``hashes_only``.
+
+    Manifest and anomaly receipts, and non-gateway surfaces, are excluded and
+    keep the ordinary content-hash recompute.
+    """
+    return (
+        receipt.get("content_mode") == "hashes_only"
+        and receipt.get("enforcement_surface") == "gateway"
+        and receipt.get("event_type") not in _NON_CALL_EVENT_TYPES
+    )
+
+
+def _verify_hashes_only_gateway_call(receipt: dict) -> tuple[list, list]:
+    """Verify the ``hashes_only`` gateway call shape.
+
+    The emitter stores empty ``inputs`` / ``outputs`` objects and preserves the
+    original ``context_hash`` / ``output_hash``. There is no content to rehash,
+    so the digests are format-checked only; their integrity rests on the full
+    fingerprint and Ed25519 signature, which are verified normally. Raw content
+    on a call labeled ``hashes_only`` is rejected.
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+    inputs = receipt.get("inputs", {})
+    outputs = receipt.get("outputs", {})
+    if not (isinstance(inputs, dict) and not inputs and isinstance(outputs, dict) and not outputs):
+        errors.append(
+            "content_mode='hashes_only' gateway call carries raw inputs/outputs "
+            "(expected empty objects with preserved context_hash/output_hash)"
+        )
+    for field in ("context_hash", "output_hash"):
+        value = receipt.get(field)
+        if not (isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value)):
+            errors.append(
+                f"{field} is not a valid SHA-256 digest under "
+                "content_mode='hashes_only' (expected 64-char lowercase hex)"
+            )
+    if not errors:
+        warnings.append(
+            "content_mode='hashes_only': inputs/outputs omitted; context_hash and "
+            "output_hash are preserved digests and were not recomputed"
+        )
+    return errors, warnings
 
 
 def verify_content_hashes(receipt: dict) -> tuple[list, list]:
@@ -631,9 +773,15 @@ def verify_content_hashes(receipt: dict) -> tuple[list, list]:
     receipt was signed with markers in place) and reports which fields
     are redacted in the warnings list.
 
+    A ``content_mode='hashes_only'`` gateway call receipt carries no content
+    and is handled by ``_verify_hashes_only_gateway_call`` instead.
+
     Returns:
         ``(errors, warnings)`` — two lists of strings.
     """
+    if _is_hashes_only_gateway_call(receipt):
+        return _verify_hashes_only_gateway_call(receipt)
+
     errors: list[str] = []
     warnings: list[str] = []
 
