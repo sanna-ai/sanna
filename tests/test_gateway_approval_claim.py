@@ -227,7 +227,7 @@ def _record_receipts(gw) -> list[dict]:
 
     def _recording(receipt):
         seen.append(receipt)
-        original(receipt)
+        return original(receipt)
 
     gw._persist_receipt = _recording
     return seen
@@ -998,9 +998,9 @@ class TestCancelledApproval:
                 await gate_hold.wait()
                 return await original_gate(*args, **kwargs)
 
-            gw._circuit_gate = _slow_gate
             try:
                 esc_id, token, _ = await _escalate(gw)
+                gw._circuit_gate = _slow_gate
                 task = asyncio.create_task(gw._forward_call(
                     _META_TOOL_APPROVE, _approve_args(esc_id, token),
                 ))
