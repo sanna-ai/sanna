@@ -12,6 +12,8 @@ pip install "sanna[mcp]"        # Adds MCP enforcement gateway and server
 pip install "sanna[otel]"       # Adds OpenTelemetry bridge
 ```
 
+Use the base install for the receipt verifier. The supported gateway install adds both `mcp` and `filelock` through the `[mcp]` extra.
+
 ## Top-Level Exports
 
 All 23 names are importable directly from `sanna`:

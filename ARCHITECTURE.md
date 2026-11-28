@@ -1907,12 +1907,11 @@ Note: The Langfuse adapter was removed in v0.12.4. Context extraction logic was 
 - `jsonschema>=4.17`
 - `pyyaml>=6.0`
 - `cryptography>=41.0`
-- `filelock>=3.0`
 
 **Optional extras:**
-- `sanna[mcp]` → `mcp>=1.0`
+- `sanna[mcp]` → `mcp>=1.0`, `filelock>=3.0` (MCP server + gateway; `filelock` guards the gateway's `pending_tokens.json` escalation token file)
 - `sanna[otel]` → `opentelemetry-api>=1.20.0`, `opentelemetry-sdk>=1.20.0`
-- `sanna[dev]` → `pytest>=7.0`, `jsonschema>=4.17`, `pyyaml>=6.0`
+- `sanna[dev]` → `pytest>=7.0`, `hypothesis>=6.100`, `jsonschema>=4.17`, `pyyaml>=6.0`, `filelock>=3.0`
 
 ---
 

@@ -6,6 +6,7 @@
 
 ### Verification
 
+- The 1.6.0 rollout covers the isolated, strict single-receipt verifier. Keep writer deployments on their current versions. Other SDK changes below are recorded for maintainers and have separate rollout gates.
 - Strict receipt-set verification authenticates every member with the requested trust options and rejects duplicate receipt IDs. AARM R5 distinguishes authenticated, unsigned and unevaluated evidence.
 - Bundle verification identifies exact policy revisions, historical hash-only references and unchecked runtime claims. Strict anchored verification of a current exact approval requires an authenticated approver. Results identify shared signing keys.
 - Receipt verification supports historical TypeScript Unicode ordering, full gateway tool-input commitments under both recorded formats, and declared hashes-only interceptor evidence. Partial evidence reports which content could be checked.
@@ -19,6 +20,10 @@
 - `patch_subprocess` in enforce mode now fully restores the original `subprocess` / `os` functions and clears interceptor state when the startup session manifest is rejected. Previously the governed wrappers stayed installed, and a later retry recorded them as the "originals".
 - The Python CLI interceptor now signs ordinary receipts with its configured receipt key and binds anomaly session identity before fingerprinting. Full mode records the command and any supplied justification. Redacted mode records field markers. Hashes-only mode keeps digests of the original input and output. A signing failure never saves an unsigned substitute.
 - The SDK and installed verifier report 1.6.0. Protocol 1.5 and the checks version dispatch remain in force. Stage isolated readers before enabling these writers. See [deployment tiers](docs/deployment-tiers.md).
+
+### Packaging
+
+- `filelock` is no longer a base dependency. Only the gateway's escalation token file delivery uses it, so it now ships with the `[mcp]` extra (the supported gateway install) and with `[dev]`, keeping the existing `filelock>=3.0` constraint. A base `pip install sanna` (reader and verifier CLIs) no longer installs it. Install `sanna[mcp]` to run the gateway. Environments that imported `filelock` only because base `sanna` pulled it in must now declare it themselves. `requires-python` stays `>=3.10`.
 
 ## [1.5.0] - 2026-06-09
 
