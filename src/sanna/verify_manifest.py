@@ -29,6 +29,18 @@ _ANOMALY_CAPABILITY_FIELD = {
     "api_invocation_anomaly": "attempted_endpoint",
 }
 
+# Documented inputs.query shapes for anomaly receipts: "<prefix><capability>".
+# Emitters: gateway "tools/call name=", CLI "subprocess name=", HTTP
+# "http endpoint=" (Python) / "api endpoint=" (TypeScript). Under
+# content_mode redacted / hashes_only the capability part MUST carry the same
+# treated value as the com.sanna.anomaly attempted_* field (spec 2.22.5), never
+# the cleartext name.
+_ANOMALY_QUERY_PREFIXES = {
+    "invocation_anomaly": ("tools/call name=",),
+    "cli_invocation_anomaly": ("subprocess name=",),
+    "api_invocation_anomaly": ("http endpoint=", "api endpoint="),
+}
+
 _ANOMALY_SURFACE_NAME = {
     "invocation_anomaly": "mcp",
     "cli_invocation_anomaly": "cli",
@@ -45,9 +57,22 @@ _VALID_ANOMALY_EVENT_TYPES = frozenset({
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
+# Name-protected events (spec 2.14 / 2.22.5): the protected name lives in
+# extensions; inputs/outputs carry no call content.
+_PROTECTED_NAME_EVENT_TYPES = frozenset({"session_manifest"}) | _VALID_ANOMALY_EVENT_TYPES
+
+# Content modes under which a protected event must not retain call content.
+_PROTECTED_CONTENT_MODES = frozenset({"redacted", "hashes_only"})
+
 _CROSS_RECEIPT_SKIP_MSG = (
     "Cross-receipt parent resolution requires receipt set; use verify_receipt_set"
 )
+
+# Checks that only verify_receipt_set can resolve (cross-receipt).
+CROSS_RECEIPT_CHECK_NAMES = frozenset({
+    "anomaly_parent_receipts_resolves_to_session_manifest",
+    "anomaly_attempted_capability_in_parent_suppressed_or_absent",
+})
 
 
 @dataclass
@@ -346,7 +371,9 @@ def _check_redaction_markers_correct(receipt: dict) -> list[Check]:
     """SAN-406: verify content_mode redaction markers are correct.
 
     Covers BOTH com.sanna.manifest list fields (Section 2.14, SAN-439 scope)
-    AND com.sanna.anomaly attempted_* fields (Section 2.22.5, SAN-406 scope).
+    AND com.sanna.anomaly attempted_* fields (Section 2.22.5, SAN-406 scope),
+    plus the anomaly ``inputs.query`` duplicate of that name
+    (``anomaly_query_is_treated``).
 
     Under content_mode=redacted, every value MUST equal the literal
     "<redacted>". Under content_mode=hashes_only, every value MUST match
@@ -402,6 +429,36 @@ def _check_redaction_markers_correct(receipt: dict) -> list[Check]:
                     ),
                 ))
 
+    # Anomaly inputs.query must not duplicate the protected name in cleartext
+    # (spec 2.22.5 name treatment applied to the documented query shape).
+    if receipt.get("event_type") in _ANOMALY_QUERY_PREFIXES and not anomaly_query_is_treated(receipt):
+        checks.append(Check(
+            name="redaction_markers_correct",
+            status="FAIL",
+            message=(
+                f"anomaly inputs.query does not carry the {content_mode} "
+                "treated capability name (expected '<documented prefix><treated "
+                "value matching the com.sanna.anomaly field>', a spec section "
+                "2.11.1 marker, or no query)"
+            ),
+        ))
+
+    # Protected events must not retain the attempted call's arguments/output
+    # (or an undocumented manifest query) alongside the treated name.
+    if content_mode in _PROTECTED_CONTENT_MODES:
+        event_type = receipt.get("event_type")
+        for path in protected_event_retained_paths(receipt):
+            checks.append(Check(
+                name="redaction_markers_correct",
+                status="FAIL",
+                message=(
+                    f"{event_type} receipt retains call content at {path} under "
+                    f"content_mode={content_mode} (protected events carry only the "
+                    "documented inputs.query; every other inputs/outputs value must "
+                    "be null, \"\" or an exact spec section 2.11.1 marker)"
+                ),
+            ))
+
     if not checks:
         checks.append(Check(
             name="redaction_markers_correct",
@@ -411,6 +468,102 @@ def _check_redaction_markers_correct(receipt: dict) -> list[Check]:
     return checks
 
 
+def anomaly_query_is_treated(receipt: dict) -> bool:
+    """Does an anomaly receipt's ``inputs.query`` honour spec 2.22.5 name treatment?
+
+    Only constrains ``content_mode`` ``redacted`` / ``hashes_only`` anomaly
+    receipts (returns ``True`` otherwise). Accepted query values:
+
+    - absent, ``None`` or ``""`` (no name carried);
+    - an exact spec section 2.11.1 marker object;
+    - ``<documented prefix><treated>`` where ``<treated>`` is a valid name
+      treatment for the mode (``"<redacted>"`` / 64-hex) and, when the
+      ``com.sanna.anomaly`` capability field is present, equals it.
+
+    Anything else (e.g. the cleartext capability name) returns ``False``.
+    """
+    content_mode = receipt.get("content_mode")
+    if content_mode not in ("redacted", "hashes_only"):
+        return True
+    event_type = receipt.get("event_type")
+    prefixes = _ANOMALY_QUERY_PREFIXES.get(event_type)
+    if prefixes is None:
+        return True
+    inputs = receipt.get("inputs")
+    query = inputs.get("query") if isinstance(inputs, dict) else None
+    if query is None or query == "":
+        return True
+    from .verify import _is_redaction_marker  # lazy: verify imports this module lazily
+    if _is_redaction_marker(query):
+        return True
+    if not isinstance(query, str):
+        return False
+    extensions = receipt.get("extensions")
+    anomaly_ext = extensions.get("com.sanna.anomaly") if isinstance(extensions, dict) else None
+    expected = (
+        anomaly_ext.get(_ANOMALY_CAPABILITY_FIELD[event_type])
+        if isinstance(anomaly_ext, dict) else None
+    )
+    for prefix in prefixes:
+        if query.startswith(prefix):
+            treated = query[len(prefix):]
+            if not _is_valid_redaction_marker(treated, content_mode):
+                return False
+            return expected is None or treated == expected
+    return False
+
+
+def _is_retention_free(value: object) -> bool:
+    """Null, ``""`` or an exact spec section 2.11.1 marker: carries no raw content."""
+    if value is None or (isinstance(value, str) and value == ""):
+        return True
+    from .verify import _is_redaction_marker  # lazy: verify imports this module lazily
+    return _is_redaction_marker(value)
+
+
+def protected_event_retained_paths(receipt: dict) -> list[str]:
+    """Paths where a name-protected event retains call content (shape only).
+
+    Applies to ``session_manifest`` and ``*_invocation_anomaly`` receipts
+    (returns ``[]`` for any other event); callers gate on ``content_mode``.
+    Genuine emitter shapes (Python and TypeScript, every surface):
+
+    - ``inputs``: ``query`` plus optionally ``context`` (``None``);
+    - ``outputs``: ``response`` (``None`` / ``""``) or ``content`` (``None``).
+
+    Every ``inputs`` value other than ``query`` and every ``outputs`` value
+    must be ``None``, ``""`` or an exact spec section 2.11.1 marker; anything
+    else (e.g. stringified attempted arguments in ``inputs.context``) is
+    reported. The ``session_manifest`` query must be absent, ``""``, the
+    literal ``"session_manifest"`` or an exact marker. The anomaly query is
+    judged separately by ``anomaly_query_is_treated``. An absent / ``None``
+    container retains nothing; a non-object container is reported whole.
+    Paths are reported in sorted key order (cross-SDK deterministic).
+    """
+    event_type = receipt.get("event_type")
+    if event_type not in _PROTECTED_NAME_EVENT_TYPES:
+        return []
+    paths: list[str] = []
+    for section in ("inputs", "outputs"):
+        container = receipt.get(section)
+        if container is None:
+            continue
+        if not isinstance(container, dict):
+            paths.append(section)
+            continue
+        for key in sorted(container):
+            value = container[key]
+            if section == "inputs" and key == "query":
+                if event_type == "session_manifest" and not (
+                    value == "session_manifest" or _is_retention_free(value)
+                ):
+                    paths.append("inputs.query")
+                continue
+            if not _is_retention_free(value):
+                paths.append(f"{section}.{key}")
+    return paths
+
+
 def _is_valid_redaction_marker(value: object, content_mode: str) -> bool:
     """Helper: does `value` conform to the expected marker format for `content_mode`?"""
     if not isinstance(value, str):
@@ -418,7 +571,7 @@ def _is_valid_redaction_marker(value: object, content_mode: str) -> bool:
     if content_mode == "redacted":
         return value == "<redacted>"
     if content_mode == "hashes_only":
-        return bool(_SHA256_HEX_RE.match(value))
+        return bool(_SHA256_HEX_RE.fullmatch(value))  # no trailing-newline slack (TS parity)
     return True  # "full" / None: any value passes (defensive).
 
 

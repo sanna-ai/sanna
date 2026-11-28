@@ -1885,10 +1885,14 @@ def _emit_cli_invocation_anomaly(binary_name: str) -> None:
     if _state.get("agent_session_id") is None:
         _state["agent_session_id"] = uuid.uuid4().hex
 
+    # Spec 2.22.5: inputs.query carries the same treated name as
+    # attempted_command (cleartext only under full / unset content_mode).
+    treated_command = redact_attempted_field(binary_name, content_mode)
+
     correlation_id = f"anomaly-cli-{uuid.uuid4().hex[:12]}"
     trace_data = build_trace_data(
         correlation_id=correlation_id,
-        query=f"subprocess name={binary_name}",
+        query=f"subprocess name={treated_command}",
         context="",
         output="",
     )
@@ -1917,7 +1921,7 @@ def _emit_cli_invocation_anomaly(binary_name: str) -> None:
         ),
         extensions={
             "com.sanna.anomaly": {
-                "attempted_command": redact_attempted_field(binary_name, content_mode),
+                "attempted_command": treated_command,
                 "suppression_basis": "session_manifest",
             },
         },

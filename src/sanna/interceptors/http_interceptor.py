@@ -1015,10 +1015,14 @@ def _emit_http_invocation_anomaly(endpoint_pattern: str) -> None:
     if _http_state.get("agent_session_id") is None:
         _http_state["agent_session_id"] = uuid.uuid4().hex
 
+    # Spec 2.22.5: inputs.query carries the same treated name as
+    # attempted_endpoint (cleartext only under full / unset content_mode).
+    treated_endpoint = redact_attempted_field(endpoint_pattern, content_mode)
+
     correlation_id = f"anomaly-http-{uuid.uuid4().hex[:12]}"
     trace_data = build_trace_data(
         correlation_id=correlation_id,
-        query=f"http endpoint={endpoint_pattern}",
+        query=f"http endpoint={treated_endpoint}",
         context="",
         output="",
     )
@@ -1047,7 +1051,7 @@ def _emit_http_invocation_anomaly(endpoint_pattern: str) -> None:
         ),
         extensions={
             "com.sanna.anomaly": {
-                "attempted_endpoint": redact_attempted_field(endpoint_pattern, content_mode),
+                "attempted_endpoint": treated_endpoint,
                 "suppression_basis": "session_manifest",
             },
         },

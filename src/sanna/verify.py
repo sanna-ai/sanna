@@ -515,14 +515,22 @@ def verify_hash_format(receipt: dict) -> list:
     return errors
 
 
-def _is_redaction_marker(value: object) -> bool:
-    """Return ``True`` if *value* is a well-formed redaction marker dict.
+_REDACTION_MARKER_KEYS = frozenset({"__redacted__", "original_hash"})
 
-    A valid marker has the shape::
+
+def _is_redaction_marker(value: object) -> bool:
+    """Return ``True`` if *value* is an exact spec section 2.11.1 marker dict.
+
+    A valid marker has exactly the two spec fields (schema ``RedactionMarker``
+    is ``additionalProperties: false``)::
 
         {"__redacted__": True, "original_hash": "<64-hex-sha256>"}
+
+    Extra keys make it a malformed marker, never a redaction.
     """
     if not isinstance(value, dict):
+        return False
+    if set(value.keys()) != _REDACTION_MARKER_KEYS:
         return False
     if value.get("__redacted__") is not True:
         return False
@@ -543,13 +551,52 @@ def _collect_redacted_fields(inputs: dict, outputs: dict) -> list[str]:
 
 
 # Known receipt slots that may carry a spec section 2.11.1 marker. The first two
-# are the canonical (Python emitter) slots; the last two are the TypeScript
-# gateway slots. Order is the deterministic error-reporting order.
+# are the canonical (Python emitter) slots; the next two are the TypeScript
+# gateway slots; inputs.query is a schema-declared marker slot (receipt.schema.json
+# inputs.query oneOf RedactionMarker). Order is the deterministic error-reporting
+# order.
 _CANONICAL_REDACTION_SLOTS: tuple[str, ...] = ("inputs.context", "outputs.response")
 _GATEWAY_REDACTION_SLOTS: tuple[str, ...] = _CANONICAL_REDACTION_SLOTS + (
     "inputs.args",
     "outputs.content",
+    "inputs.query",
 )
+
+_MARKER_MALFORMED_DETAIL = (
+    "malformed (expected exactly {__redacted__: true, original_hash: "
+    "<64-char lowercase hex>}; missing/invalid original_hash or extra keys)"
+)
+
+
+def _is_protected_name_event_without_call_content(receipt: dict) -> bool:
+    """Name-treated event (spec 2.14 / 2.22.5) that carries no call content.
+
+    ``session_manifest`` and ``*_invocation_anomaly`` receipts protect names
+    inside ``extensions`` (validated by ``verify_manifest``), not with spec
+    section 2.11.1 call-content markers. Under ``content_mode='redacted'`` they
+    need no call marker ONLY when their ``inputs`` / ``outputs`` carry nothing
+    but the documented query (shared rule:
+    ``verify_manifest.protected_event_retained_paths``):
+
+    - ``session_manifest``: query absent/empty, the literal
+      ``"session_manifest"`` or an exact marker;
+    - anomalies: query absent/empty, an exact marker, or the treated
+      ``<prefix><treated name>`` form (``verify_manifest.anomaly_query_is_treated``);
+    - every other ``inputs`` / ``outputs`` value is ``None``, ``""`` or an
+      exact spec section 2.11.1 marker.
+
+    Raw call content (e.g. stringified arguments) keeps the ordinary
+    call-marker requirement (and is also rejected by ``verify_manifest``).
+    """
+    event_type = receipt.get("event_type")
+    if event_type not in _NON_CALL_EVENT_TYPES:
+        return False
+    if not isinstance(receipt.get("inputs"), dict) or not isinstance(receipt.get("outputs"), dict):
+        return False
+    from .verify_manifest import anomaly_query_is_treated, protected_event_retained_paths
+    if protected_event_retained_paths(receipt):
+        return False
+    return anomaly_query_is_treated(receipt)
 
 
 def _declared_redacted_fields(receipt: dict) -> frozenset[str] | None:
@@ -586,14 +633,20 @@ def _check_gateway_redaction_markers_correct(receipt: dict) -> list[str]:
        marker. Claim/state mismatch the other direction (markers present without
        a corresponding metadata claim).
 
+    Markers must be exact: the two spec fields and nothing else.
+
     Scope note: when ``redacted_fields`` is absent or malformed, only
     ``inputs.context`` and ``outputs.response`` are checked (the historical
     rule above, matching ``sanna.redaction._apply_redaction_markers``).
+    Name-treated events (``session_manifest`` / ``*_invocation_anomaly``) that
+    carry no call content are exempt from rule 1: their names are protected in
+    extensions and validated by ``verify_manifest``
+    (``_is_protected_name_event_without_call_content``).
 
     When ``redacted_fields`` is a list of strings it is a declaration that must
-    be truthful against the known gateway slots ``inputs.context``,
-    ``outputs.response``, ``inputs.args`` and ``outputs.content`` (the latter two
-    are emitted by the TypeScript gateway):
+    be truthful against the known slots ``inputs.context``,
+    ``outputs.response``, ``inputs.args``, ``outputs.content`` (the TypeScript
+    gateway slots) and ``inputs.query`` (schema-declared marker slot):
 
     - ``content_mode='redacted'``: every declared path must be a known slot
       holding a valid marker, and at least one known slot must be declared.
@@ -671,11 +724,14 @@ def _check_gateway_redaction_markers_correct(receipt: dict) -> list[str]:
             elif not _is_redaction_marker(value):
                 errors.append(
                     f"REDACTION_CLAIM_WITHOUT_MARKER: {path} marker is "
-                    "malformed (missing or invalid original_hash; expected "
-                    "64-char lowercase hex)"
+                    f"{_MARKER_MALFORMED_DETAIL}"
                 )
     elif content_mode == "redacted":
-        if not (ctx_is_valid_marker or resp_is_valid_marker):
+        # Name-treated events (manifest / anomaly) with no call content protect
+        # names in extensions, not with call markers (validated by verify_manifest).
+        if not (ctx_is_valid_marker or resp_is_valid_marker) and not (
+            _is_protected_name_event_without_call_content(receipt)
+        ):
             errors.append(
                 "REDACTION_CLAIM_WITHOUT_MARKER: content_mode='redacted' is "
                 "claimed but neither inputs.context nor outputs.response contains "
@@ -684,14 +740,12 @@ def _check_gateway_redaction_markers_correct(receipt: dict) -> list[str]:
         if ctx_is_marker_attempt and not ctx_is_valid_marker:
             errors.append(
                 "REDACTION_CLAIM_WITHOUT_MARKER: inputs.context marker is "
-                "malformed (missing or invalid original_hash; expected 64-char "
-                "lowercase hex)"
+                f"{_MARKER_MALFORMED_DETAIL}"
             )
         if resp_is_marker_attempt and not resp_is_valid_marker:
             errors.append(
                 "REDACTION_CLAIM_WITHOUT_MARKER: outputs.response marker is "
-                "malformed (missing or invalid original_hash; expected 64-char "
-                "lowercase hex)"
+                f"{_MARKER_MALFORMED_DETAIL}"
             )
     elif content_mode == "full":
         if ctx_is_valid_marker or resp_is_valid_marker:
@@ -759,6 +813,115 @@ def _verify_hashes_only_gateway_call(receipt: dict) -> tuple[list, list]:
         warnings.append(
             "content_mode='hashes_only': inputs/outputs omitted; context_hash and "
             "output_hash are preserved digests and were not recomputed"
+        )
+    return errors, warnings
+
+
+# Exact fingerprint-bound omission declaration recorded by the gateway emitter
+# at extensions["com.sanna.gateway"]["content_omission"] for hashes_only call
+# receipts (extensions participate in the receipt fingerprint).
+_HASHES_ONLY_CONTENT_OMISSION: dict = {
+    "content_mode": "hashes_only",
+    "omitted_paths": ["inputs", "outputs"],
+    "retained_digests": ["context_hash", "output_hash"],
+    "independently_rehashable": False,
+}
+
+
+def _content_omission_declaration(receipt: dict) -> tuple[bool, object]:
+    """Return ``(present, value)`` for the com.sanna.gateway content_omission entry."""
+    extensions = receipt.get("extensions")
+    if not isinstance(extensions, dict):
+        return False, None
+    gateway_ext = extensions.get("com.sanna.gateway")
+    if not isinstance(gateway_ext, dict) or "content_omission" not in gateway_ext:
+        return False, None
+    return True, gateway_ext["content_omission"]
+
+
+def _is_exact_content_omission(value: object) -> bool:
+    # Type-exact comparison: reject bool/int confusion (e.g. 0 for False).
+    if not isinstance(value, dict) or set(value) != set(_HASHES_ONLY_CONTENT_OMISSION):
+        return False
+    return all(
+        type(value[k]) is type(v) and value[k] == v
+        for k, v in _HASHES_ONLY_CONTENT_OMISSION.items()
+    )
+
+
+def _is_stripped_hashes_only_gateway_call(receipt: dict) -> bool:
+    if not _is_hashes_only_gateway_call(receipt):
+        return False
+    inputs = receipt.get("inputs")
+    outputs = receipt.get("outputs")
+    return isinstance(inputs, dict) and not inputs and isinstance(outputs, dict) and not outputs
+
+
+def _check_hashes_only_attribution(
+    receipt: dict, signature_verified: bool,
+) -> tuple[list[str], list[str]]:
+    """Attribute a hashes_only content omission to the emitter (spec 2.14).
+
+    ``content_mode`` is unfingerprinted metadata, so on its own it cannot
+    attribute the omission of ``inputs`` / ``outputs``. A stripped gateway
+    call receipt is attributed when EITHER:
+
+    - it carries the exact ``extensions["com.sanna.gateway"].content_omission``
+      declaration (fingerprint-bound), OR
+    - (supported legacy receipts emitted before the declaration existed) its
+      Ed25519 receipt signature was verified against the caller-supplied
+      trusted public key.
+
+    Otherwise the omission is unattested and rejected. A malformed
+    declaration, or a declaration on a receipt that is not a stripped
+    hashes_only gateway call, is rejected regardless of signature. In every
+    accepted case the retained digests are reported as not independently
+    recomputed (see ``_verify_hashes_only_gateway_call``).
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+    present, declaration = _content_omission_declaration(receipt)
+    stripped = _is_stripped_hashes_only_gateway_call(receipt)
+
+    if present and not _is_exact_content_omission(declaration):
+        errors.append(
+            "HASHES_ONLY_OMISSION_DECLARATION_MALFORMED: "
+            "extensions['com.sanna.gateway'].content_omission must be exactly "
+            "{content_mode: 'hashes_only', omitted_paths: ['inputs', 'outputs'], "
+            "retained_digests: ['context_hash', 'output_hash'], "
+            "independently_rehashable: false}"
+        )
+        return errors, warnings
+    if present and not stripped:
+        errors.append(
+            "HASHES_ONLY_OMISSION_DECLARATION_MISMATCH: content_omission is "
+            "declared but the receipt is not a content_mode='hashes_only' gateway "
+            "call receipt with empty inputs/outputs (claim/state mismatch)"
+        )
+        return errors, warnings
+    if not stripped:
+        return errors, warnings
+
+    if present:
+        warnings.append(
+            "HASHES_ONLY_OMISSION_DECLARED: content omission attributed by the "
+            "fingerprint-bound extensions['com.sanna.gateway'].content_omission "
+            "declaration; context_hash/output_hash were not independently recomputed"
+        )
+    elif signature_verified:
+        warnings.append(
+            "HASHES_ONLY_LEGACY_SIGNED: legacy hashes_only receipt without a "
+            "content_omission declaration; omission attributed via the verified "
+            "trusted receipt signature; context_hash/output_hash were not "
+            "independently recomputed"
+        )
+    else:
+        errors.append(
+            "HASHES_ONLY_OMISSION_UNATTESTED: content_mode='hashes_only' gateway "
+            "call omits inputs/outputs without a fingerprint-bound "
+            "extensions['com.sanna.gateway'].content_omission declaration and no "
+            "trusted receipt signature was verified; the omission cannot be "
+            "attributed to the emitter"
         )
     return errors, warnings
 
@@ -1293,6 +1456,7 @@ def verify_receipt(
         warnings.append("Receipt has FAIL status with critical check failure but no enforcement recorded")
 
     # 7. Receipt signature verification (if public key provided)
+    signature_verified = False
     if public_key_path is not None or public_key_pem is not None:
         sig_block = receipt.get("receipt_signature")
         if not sig_block:
@@ -1305,6 +1469,16 @@ def verify_receipt(
                 sig_valid = verify_receipt_signature_from_pem(receipt, public_key_pem)
             if not sig_valid:
                 errors.append("Receipt signature verification FAILED — receipt may have been tampered")
+            else:
+                signature_verified = True
+
+    # 7b. hashes_only content-omission attribution (fingerprint-bound
+    # declaration, or verified trusted signature for legacy receipts).
+    attribution_errors, attribution_warnings = _check_hashes_only_attribution(
+        receipt, signature_verified,
+    )
+    errors.extend(attribution_errors)
+    warnings.extend(attribution_warnings)
 
     # 8. Constitution chain verification (if constitution path provided)
     if constitution_path:
@@ -1440,14 +1614,17 @@ def verify_receipt_set(
 
         event_type = receipt.get("event_type")
         if event_type in _ANOMALY_TYPES:
-            # Run cross-receipt checks with the full receipt set.
-            cross_checks = verify_invocation_anomaly_receipt(receipt, receipt_set=receipts)
+            # Run cross-receipt checks with the full receipt set. Only checks
+            # 11 and 12 depend on the set; the per-receipt checks (event type,
+            # redaction_markers_correct) were already counted by verify_receipt()
+            # and must not be counted twice.
+            from .verify_manifest import CROSS_RECEIPT_CHECK_NAMES as _CROSS_NAMES
+            cross_checks = [
+                c for c in verify_invocation_anomaly_receipt(receipt, receipt_set=receipts)
+                if c.name in _CROSS_NAMES
+            ]
             # Merge cross-receipt checks into the result, replacing the WARN
             # placeholders that verify_receipt() emitted for checks 11 and 12.
-            _CROSS_NAMES = {
-                "anomaly_parent_receipts_resolves_to_session_manifest",
-                "anomaly_attempted_capability_in_parent_suppressed_or_absent",
-            }
             retained = [c for c in result.checks if c.name not in _CROSS_NAMES]
             merged_checks = retained + cross_checks
 

@@ -75,8 +75,10 @@ REJECT = {
     "ts-marker-without-metadata": _receipt(inputs={"args": M}, outputs={"content": "raw"}),
     "malformed-metadata-cannot-establish-ts": _receipt(inputs={"args": M}, outputs={"content": "raw"},
                                                        fields="inputs.args"),
-    "unknown-path-only": _receipt(inputs={"query": M, "context": "raw"}, outputs={"response": "raw"},
-                                  fields=["inputs.query"]),
+    # inputs.query is a schema-declared marker slot (accepted in test_inputs_query_*);
+    # an arbitrary inputs key is not.
+    "unknown-path-only": _receipt(inputs={"prompt": M, "context": "raw"}, outputs={"response": "raw"},
+                                  fields=["inputs.prompt"]),
     "unknown-path-alongside-valid": _receipt(inputs={"args": M}, outputs={"content": "raw"},
                                              fields=["inputs.args", "extensions.x"]),
     "empty-metadata-redacted": _receipt(inputs={"context": M}, outputs={"response": "raw"}, fields=[]),
