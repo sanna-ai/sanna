@@ -135,6 +135,13 @@ def create_bundle(
         constitution_public_key_path: Path to the constitution author's Ed25519
             public key PEM file. When the constitution was signed by a different
             key than the receipt, provide this so the bundle includes both keys.
+            It (else ``public_key_path``) is the author key used to verify the
+            author-to-approver chain in ``governance_summary``.
+
+    ``metadata.governance_summary`` for a constitution with an approval record reports
+    ``constitution_approval_signature_verified`` (approver signature only),
+    ``constitution_author_signature_verified`` (author signature only) and
+    ``constitution_approval_verified`` — True only when both verify.
 
     Returns:
         Path to the created bundle.
@@ -218,8 +225,17 @@ def create_bundle(
         metadata["approved_at"] = current.get("approved_at")
         metadata["constitution_version"] = current.get("constitution_version")
         metadata["content_hash"] = current.get("content_hash")
-        metadata["approval_scope"], approval_sig_valid = _approval_state_for_file(
-            constitution_path, approver_public_key_path,
+        # The author key is the separately supplied constitution key, else
+        # the receipt key (same author for both).
+        author_key_path = (
+            constitution_public_key_path
+            if constitution_public_key_path is not None
+            else public_key_path
+        )
+        (
+            metadata["approval_scope"], approval_sig_valid, author_sig_valid,
+        ) = _approval_state_for_file(
+            constitution_path, approver_public_key_path, author_key_path,
         )
         if approval_sig_valid is False:
             raise ValueError(
@@ -230,10 +246,16 @@ def create_bundle(
     else:
         metadata["approval_status"] = "unapproved"
         approval_sig_valid = None
+        author_sig_valid = False
 
     # v0.9.0: Build governance_summary. Only an approval that binds this
-    # exact author-signed revision is summarised as an approval, and it is
-    # only "verified" after a real Ed25519 check with the supplied key.
+    # exact author-signed revision is summarised as an approval.
+    #   constitution_approval_signature_verified: the approver's Ed25519
+    #       signature verified with the supplied approver key (only).
+    #   constitution_author_signature_verified: the author signature over the
+    #       approved revision verified with the supplied author key.
+    #   constitution_approval_verified: the full author-to-approver chain —
+    #       True only after BOTH keys verify.
     from .constitution import APPROVAL_SCOPE_EXACT_REVISION
     approval_scope = metadata.get("approval_scope")
     binds_revision = approval_scope == APPROVAL_SCOPE_EXACT_REVISION
@@ -242,16 +264,19 @@ def create_bundle(
     }
     if approval_scope is not None:
         governance_summary["constitution_approval_scope"] = approval_scope
-    if metadata["approval_status"] == "approved" and binds_revision:
+    is_exact_approval = metadata["approval_status"] == "approved" and binds_revision
+    if is_exact_approval:
         approver = metadata.get("approver_id", "")
         role = metadata.get("approver_role", "")
         governance_summary["constitution_approved_by"] = f"{approver} ({role})" if role else approver
         governance_summary["constitution_version"] = metadata.get("constitution_version")
         governance_summary["approval_date"] = metadata.get("approved_at")
+    approver_sig_verified = is_exact_approval and approval_sig_valid is True
+    if approval_scope is not None:
+        governance_summary["constitution_approval_signature_verified"] = approver_sig_verified
+        governance_summary["constitution_author_signature_verified"] = author_sig_valid is True
     governance_summary["constitution_approval_verified"] = (
-        metadata["approval_status"] == "approved"
-        and binds_revision
-        and approval_sig_valid is True
+        approver_sig_verified and author_sig_valid is True
     )
 
     # v0.9.1: Identity verification in governance_summary
@@ -347,9 +372,11 @@ def verify_bundle(
               key_id must appear in the set; otherwise the trust check
               fails. ``trust_anchored=True``.
 
-            Approval signature key_ids are NOT checked against the trust
-            anchor in the current implementation; this is a known
-            limitation tracked under SAN-403 PR 1.
+            When an exact-revision approval signature verifies with a
+            bundled key, the key_id of that actual matching approver key
+            must also appear in the set. An approval whose signature no
+            bundled key verifies is never trust-anchored (the check detail
+            says so); legacy records are inspected only and are not anchored.
 
     Returns:
         BundleVerificationResult with per-step checks and summary.
@@ -639,6 +666,8 @@ def verify_bundle(
             errors.append(f"Constitution load failed: {e}")
             constitution = None
 
+        # True only after a real Ed25519 check of the author signature.
+        author_sig_verified = False
         if constitution is not None:
             sig = constitution.provenance.signature
             if sig and sig.value:
@@ -655,6 +684,7 @@ def verify_bundle(
                     const_valid = False
 
                 if const_valid:
+                    author_sig_verified = True
                     signed_by = sig.signed_by or "unknown"
                     checks.append(BundleCheck(
                         "Constitution signature", True,
@@ -719,19 +749,29 @@ def verify_bundle(
             errors.append("Receipt is not signed")
 
         # ---- Step 7: Approval verification (v0.9.0) ----
+        # approver_key_id: the bundled key that actually verified an
+        # exact-revision approval signature (None when nothing was verified).
+        approver_key_id: Optional[str] = None
+        approval_unverified = False
         if constitution is not None:
             _const_sig = constitution.provenance.signature
-            approval_check = _verify_approval_in_bundle(
+            approval_check, approver_key_id = _evaluate_approval_in_bundle(
                 constitution, public_keys_dir,
                 known_key_ids=(receipt_key_id, _const_sig.key_id if _const_sig else None),
+                author_signature_verified=author_sig_verified,
             )
             checks.append(approval_check)
+            _rec = constitution.approval.current if constitution.approval else None
+            approval_unverified = (
+                _rec is not None and _rec.status == "approved"
+                and approver_key_id is None
+            )
 
         # ---- Step 8: Trust anchor (SAN-403) ----
         # receipt_key_id is set earlier during key resolution (may be "").
         # Constitution is single-sig; collect its key_id if available.
-        # Approval signature key_ids are NOT checked against the trust anchor
-        # (known limitation; tracked under SAN-403 PR 1).
+        # When an exact-revision approval is presented as signature-verified,
+        # the actual matching approver key must also be in the anchor.
         constitution_key_ids: list[str] = []
         if constitution is not None:
             const_sig = constitution.provenance.signature
@@ -746,6 +786,8 @@ def verify_bundle(
             for cid in constitution_key_ids:
                 if cid not in trusted_key_ids:
                     untrusted.append(("constitution", cid))
+            if approver_key_id and approver_key_id not in trusted_key_ids:
+                untrusted.append(("approver", approver_key_id))
 
             if untrusted:
                 detail = "; ".join(
@@ -760,11 +802,17 @@ def verify_bundle(
             else:
                 n_const = len(constitution_key_ids)
                 n_anchor = len(trusted_key_ids)
-                checks.append(BundleCheck(
-                    "Trust anchor", True,
-                    f"Receipt + {n_const} constitution key_id(s) all in trust anchor "
-                    f"({n_anchor} keys total)",
-                ))
+                approver_note = " + approver key_id" if approver_key_id else ""
+                detail = (
+                    f"Receipt + {n_const} constitution key_id(s){approver_note} "
+                    f"all in trust anchor ({n_anchor} keys total)"
+                )
+                if approval_unverified:
+                    detail += (
+                        "; approval signature not verified by a bundled key — "
+                        "approval is NOT trust-anchored"
+                    )
+                checks.append(BundleCheck("Trust anchor", True, detail))
         else:
             checks.append(BundleCheck(
                 "Trust anchor", True,
@@ -814,11 +862,15 @@ def _approval_signature_valid(record, public_key_path) -> bool:
 def _approval_state_for_file(
     constitution_path: Path,
     approver_public_key_path: Optional[str | Path],
-) -> tuple[str, Optional[bool]]:
-    """(binding scope, approval signature validity) of the file's current record.
+    author_public_key_path: Optional[str | Path] = None,
+) -> tuple[str, Optional[bool], bool]:
+    """(binding scope, approval signature validity, author signature validity)
+    of the file's current record.
 
-    Signature validity is None when no approver key was supplied or the
-    record is not 'approved' (nothing to confirm), else the Ed25519 result.
+    Approval signature validity is None when no approver key was supplied or
+    the record is not 'approved' (nothing to confirm), else the Ed25519
+    result. Author signature validity is True only after a real Ed25519
+    check of the constitution signature with ``author_public_key_path``.
     Scope fails closed to ``APPROVAL_SCOPE_UNBOUND`` when the file cannot be
     loaded/classified (e.g. integrity failure).
     """
@@ -830,17 +882,27 @@ def _approval_state_for_file(
         constitution = load_constitution(str(constitution_path))
         binding = classify_approval_binding(constitution)
     except (SannaConstitutionError, ValueError, TypeError, OSError):
-        return APPROVAL_SCOPE_UNBOUND, None
+        return APPROVAL_SCOPE_UNBOUND, None, False
     if binding is None:
-        return APPROVAL_SCOPE_UNBOUND, None
+        return APPROVAL_SCOPE_UNBOUND, None, False
     record = constitution.approval.current
     sig_valid = None
     if approver_public_key_path is not None and record.status == "approved":
         sig_valid = _approval_signature_valid(record, approver_public_key_path)
-    return binding.scope, sig_valid
+    author_valid = False
+    if author_public_key_path is not None:
+        from .crypto import verify_constitution_full
+        try:
+            author_valid = verify_constitution_full(
+                constitution, str(author_public_key_path),
+            ) is True
+        except (ValueError, TypeError, OSError):
+            author_valid = False
+    return binding.scope, sig_valid, author_valid
 
 def _verify_approval_in_bundle(
     constitution, public_keys_dir: Path, known_key_ids=(),
+    author_signature_verified: Optional[bool] = None,
 ) -> BundleCheck:
     """Verify the constitution approval within a bundle.
 
@@ -849,25 +911,46 @@ def _verify_approval_in_bundle(
        author-signed revision. A record that binds nothing fails; a legacy
        core-policy-hash record passes only as limited-scope inspection and is
        never reported as approval of this revision.
-    2. Verifies the approval signature with the bundled keys. Valid →
+    2. An 'approved' record must carry a structurally valid Ed25519
+       signature, even when no approver key is bundled.
+    3. Verifies the approval signature with the bundled keys. Valid →
        "signature verified"; no approver key bundled → passes with a
        "not verified" warning; approver key(s) bundled (any key not in
        ``known_key_ids``) but none verifies → fails.
+    4. The author-to-approver chain is reported as authenticated only when
+       ``author_signature_verified`` is True as well; a verified approver
+       signature over a revision whose author signature did not verify fails.
 
     Returns a single BundleCheck.
+    """
+    return _evaluate_approval_in_bundle(
+        constitution, public_keys_dir, known_key_ids, author_signature_verified,
+    )[0]
+
+
+def _evaluate_approval_in_bundle(
+    constitution, public_keys_dir: Path, known_key_ids=(),
+    author_signature_verified: Optional[bool] = None,
+) -> tuple[BundleCheck, Optional[str]]:
+    """``_verify_approval_in_bundle`` plus the key_id of the bundled key that
+    actually verified an exact-revision approval signature (else None).
+
+    The trust anchor step requires that key_id whenever the bundle presents
+    an exact-revision approval as signature-verified.
     """
     from .constitution import (
         classify_approval_binding,
         APPROVAL_BINDING_REVISION_V1,
         APPROVAL_SCOPE_UNBOUND,
     )
+    from .crypto import _is_well_formed_signature_b64
 
     approval = constitution.approval
     if approval is None or approval.current is None:
         return BundleCheck(
             "Approval verification", True,
             "Constitution has no approval block (not required)",
-        )
+        ), None
 
     record = approval.current
 
@@ -875,14 +958,22 @@ def _verify_approval_in_bundle(
         return BundleCheck(
             "Approval verification", False,
             f"Approval status is '{record.status}', not 'approved'",
-        )
+        ), None
 
     # CRITICAL: Require non-empty approval_signature when status=="approved"
     if not record.approval_signature:
         return BundleCheck(
             "Approval verification", False,
             "Approval record claims 'approved' but approval_signature is missing/empty",
-        )
+        ), None
+
+    # ... and it must be structurally an Ed25519 signature, key or no key.
+    if not _is_well_formed_signature_b64(record.approval_signature):
+        return BundleCheck(
+            "Approval verification", False,
+            "Approval record claims 'approved' but approval_signature is not a "
+            "structurally valid Ed25519 signature (expected base64 of 64 bytes)",
+        ), None
 
     # Verify content_hash binds this exact author-signed revision
     binding = classify_approval_binding(constitution, record)
@@ -890,26 +981,28 @@ def _verify_approval_in_bundle(
         return BundleCheck(
             "Approval verification", False,
             "Content hash mismatch: " + binding.describe(),
-        )
+        ), None
 
     # Try to verify approval signature with available public keys. Keys that
     # are neither the receipt nor the constitution author key were supplied
     # as approver keys: if any exist and none verifies, that is an invalid
     # supplied-key verification (fail), distinct from a missing key (warn).
     sig_verified = False
+    matched_key_id: Optional[str] = None
     supplied_approver_keys = 0
     if public_keys_dir.exists():
         from .crypto import load_public_key, compute_key_id
         known = {k for k in known_key_ids if k}
-        for pkf in public_keys_dir.glob("*.pub"):
+        for pkf in sorted(public_keys_dir.glob("*.pub")):
             try:
                 kid = compute_key_id(load_public_key(str(pkf)))
             except (ValueError, TypeError, OSError):
                 kid = None
             if kid is None or kid not in known:
                 supplied_approver_keys += 1
-            if _approval_signature_valid(record, pkf):
+            if kid is not None and _approval_signature_valid(record, pkf):
                 sig_verified = True
+                matched_key_id = kid
                 break
 
     if not sig_verified and supplied_approver_keys:
@@ -918,7 +1011,7 @@ def _verify_approval_in_bundle(
             f"Approval signature does not verify with the supplied approver "
             f"public key(s) ({supplied_approver_keys} in bundle) — invalid approval "
             f"signature or wrong approver key",
-        )
+        ), None
 
     if binding.is_legacy:
         sig_note = (
@@ -930,23 +1023,34 @@ def _verify_approval_in_bundle(
             "Approval verification", True,
             f"WARNING: {binding.describe()}. Record by {record.approver_id} is "
             f"not an approval of this exact revision ({sig_note}).",
-        )
+        ), None
 
     if sig_verified:
         approver = record.approver_id
         role = record.approver_role
+        if author_signature_verified is not True:
+            # The approver signed this digest, but the revision it binds is
+            # not author-authenticated: the chain is not authenticated.
+            return BundleCheck(
+                "Approval verification", False,
+                f"Approver signature by {approver} ({role}) verified, but the "
+                f"constitution author signature did not verify — author-to-approver "
+                f"chain NOT authenticated; approval not verified",
+            ), matched_key_id
         return BundleCheck(
             "Approval verification", True,
             f"Approved by {approver} ({role}), content hash binds exact revision "
-            f"({APPROVAL_BINDING_REVISION_V1}), signature verified",
-        )
+            f"({APPROVAL_BINDING_REVISION_V1}), signature verified; "
+            f"author-to-approver chain authenticated "
+            f"(approver key_id {matched_key_id[:16]}...)",
+        ), matched_key_id
 
     return BundleCheck(
         "Approval verification", True,
         f"Approved by {record.approver_id}, content hash binds exact revision. "
         f"WARNING: Approval signature present but no approver public key in bundle "
         f"— signature not verified. Include approver key for full verification.",
-    )
+    ), None
 
 
 def _verify_provenance_chain(receipt: dict, constitution) -> list[str]:

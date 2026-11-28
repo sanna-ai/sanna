@@ -248,6 +248,26 @@ def verify_signature(data: bytes, signature_b64: str, public_key: Ed25519PublicK
         return False
 
 
+#: Raw length of an Ed25519 signature (RFC 8032).
+_ED25519_SIGNATURE_LEN = 64
+
+
+def _is_well_formed_signature_b64(signature_b64) -> bool:
+    """True iff ``signature_b64`` is structurally an Ed25519 signature.
+
+    Uses the same decoding rules as ``verify_signature`` (whitespace
+    stripped, strict base64) and requires exactly 64 raw bytes. This is a
+    structural check only — it proves nothing about who signed.
+    """
+    if not isinstance(signature_b64, str) or not signature_b64.strip():
+        return False
+    try:
+        raw = base64.b64decode(re.sub(r"\s+", "", signature_b64), validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    return len(raw) == _ED25519_SIGNATURE_LEN
+
+
 # =============================================================================
 # CONSTITUTION SIGNING (v0.6.3: full-document)
 # =============================================================================

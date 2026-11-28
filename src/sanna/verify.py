@@ -949,6 +949,9 @@ def _verify_approval_chain(
        author-signed revision (error if it binds nothing; warning with
        limited scope if it is a legacy core-policy-hash record).
     2. If approver public key provided, verify approval Ed25519 signature.
+       Without one, an 'approved' record must still carry a structurally
+       valid Ed25519 signature (error if missing/malformed; warning that it
+       is unverified otherwise).
     3. Receipt's constitution_approval matches constitution's approval.
 
     Returns (errors, warnings) tuple.
@@ -1008,11 +1011,28 @@ def _verify_approval_chain(
                         errors.append("Approval signature verification FAILED")
                 except (ValueError, TypeError, OSError) as e:
                     errors.append(f"Approval signature verification error: {e}")
-        elif record.status == "approved" and record.approval_signature:
-            warnings.append(
-                "Approval signature present but no --approver-public-key provided "
-                "— signature not verified"
-            )
+        elif record.status == "approved":
+            # Without an approver key the signature cannot be authenticated,
+            # but an 'approved' record must still carry a structurally valid
+            # Ed25519 signature: a missing or malformed one is never an
+            # approval, whatever its binding scope.
+            from .crypto import _is_well_formed_signature_b64
+            if not record.approval_signature:
+                errors.append(
+                    "Constitution approval record claims 'approved' but "
+                    "approval_signature is missing/empty"
+                )
+            elif not _is_well_formed_signature_b64(record.approval_signature):
+                errors.append(
+                    "Constitution approval record claims 'approved' but "
+                    "approval_signature is not a structurally valid Ed25519 "
+                    "signature (expected base64 of 64 bytes)"
+                )
+            else:
+                warnings.append(
+                    "Approval signature present but no --approver-public-key provided "
+                    "— signature not verified"
+                )
 
         # 4. Cross-check receipt's constitution_approval if present.
         # The SDK reports records that do not bind the current revision as
