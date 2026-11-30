@@ -13,7 +13,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 from .receipt import generate_receipt, receipt_to_dict, SannaReceipt, TOOL_VERSION
-from .utils.safe_json import safe_json_load, safe_json_loads
+from .utils.safe_json import load_receipt_json_file, safe_json_load, safe_json_loads
 from .verify import (
     verify_receipt, verify_receipt_set, load_schema, VerificationResult, DuplicateReceiptIdError,
 )
@@ -511,10 +511,10 @@ def main_verify():
         print("Error: Provide a receipt file path or use --receipt-set", file=sys.stderr)
         return 5
 
-    # Load receipt
+    # Load receipt: strict UTF-8, exact integers, no non-integers, no
+    # duplicate keys (single-receipt file admission only).
     try:
-        with open(args.receipt) as f:
-            receipt = safe_json_load(f)
+        receipt = load_receipt_json_file(args.receipt)
     except FileNotFoundError:
         print(f"Error: Receipt file not found: {args.receipt}", file=sys.stderr)
         return 5

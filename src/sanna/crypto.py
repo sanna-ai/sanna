@@ -260,6 +260,30 @@ def verify_signature(data: bytes, signature_b64: str, public_key: Ed25519PublicK
 #: Raw length of an Ed25519 signature (RFC 8032).
 _ED25519_SIGNATURE_LEN = 64
 
+#: Spec section 5.1: the only whitespace a Base64 value may carry.
+_B64_ASCII_WHITESPACE_RE = re.compile(r"[\t\n\r ]")
+
+#: RFC 4648 section 4 standard alphabet in complete 4-character groups, with
+#: the required "=" padding and only at the end.
+_STANDARD_PADDED_B64_RE = re.compile(
+    r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?"
+)
+
+
+def _is_standard_padded_b64(value) -> bool:
+    """True iff ``value`` is spec section 5.1 Base64 text.
+
+    After removing only TAB, LF, CR and SPACE, the value must be non-empty
+    standard-alphabet Base64 with correct padding. Other whitespace
+    (``\\v``, ``\\f``, NBSP, ...), Base64url, missing or excess padding and
+    embedded ``=`` are refused; ``re.sub(r"\\s+", ...)`` plus
+    ``b64decode(validate=True)`` alone admits some of them.
+    """
+    if not isinstance(value, str):
+        return False
+    stripped = _B64_ASCII_WHITESPACE_RE.sub("", value)
+    return bool(stripped) and _STANDARD_PADDED_B64_RE.fullmatch(stripped) is not None
+
 
 def _is_well_formed_signature_b64(signature_b64) -> bool:
     """True iff ``signature_b64`` is structurally an Ed25519 signature.
@@ -595,6 +619,9 @@ def _verify_receipt_with_key(
 
     signature_b64 = sig_block.get("signature", "")
     if not signature_b64:
+        return False
+    # Receipt intake: the signature must be spec section 5.1 Base64.
+    if not _is_standard_padded_b64(signature_b64):
         return False
 
     # Check key_id matches
