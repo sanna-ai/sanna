@@ -14,6 +14,10 @@ Public API:
     compute_fingerprints(receipt)      -> FingerprintPair | None
     FingerprintPair  (NamedTuple of receipt_fingerprint + full_fingerprint)
 
+Verifier-only (spec §4.3.1, explicit-null triggered_by compatibility):
+    checks_trigger_selection_ambiguous(receipt)            -> bool
+    compute_null_trigger_presence_fingerprints(receipt)    -> FingerprintPair | None
+
 Returns None when the receipt is missing cv-specific required fields
 (e.g., cv=10 without agent_identity). Verifier path translates None to
 (False, "", ""). Emission paths assert non-None or fail-loud, per
@@ -61,6 +65,60 @@ def compute_fingerprint_input(
         cv >=  6: 14 fields (spec v1.0-v1.1)
         cv <=  5: 12 fields (legacy)
     """
+    return _fingerprint_input(receipt, profile, expand_checks=None)
+
+
+def checks_trigger_selection_ambiguous(receipt: dict) -> bool:
+    """True when the spec §4.3 check-field selection is ambiguous.
+
+    That is: no check carries a non-null ``triggered_by`` and at least one
+    check carries an explicit ``"triggered_by": null``. Only then do the two
+    supported SDK conventions differ (the non-null rule selects the base
+    field set; the TypeScript SDK's key-presence rule, through 1.6.0, selects
+    the expanded set). Every other receipt has exactly one selection.
+    Malformed ``checks`` are never ambiguous.
+    """
+    checks = receipt.get("checks") if isinstance(receipt, dict) else None
+    if not isinstance(checks, list):
+        return False
+    explicit_null = False
+    for c in checks:
+        if not isinstance(c, dict):
+            return False
+        if "triggered_by" not in c:
+            continue
+        if c["triggered_by"] is not None:
+            return False
+        explicit_null = True
+    return explicit_null
+
+
+def compute_null_trigger_presence_fingerprints(
+    receipt: dict, profile: str = RECEIPT_PROFILE_CANONICAL,
+) -> Optional[FingerprintPair]:
+    """Verifier-only: the §4.3.1 key-presence fingerprint pair.
+
+    Returns the pair built with the expanded check field set, under
+    ``profile``, ONLY for a receipt where
+    :func:`checks_trigger_selection_ambiguous` holds; ``None`` otherwise
+    (including missing cv-required fields). No other formula variant is
+    produced. Emitters never call this.
+    """
+    if not checks_trigger_selection_ambiguous(receipt):
+        return None
+    fp_input = _fingerprint_input(receipt, profile, expand_checks=True)
+    if fp_input is None:
+        return None
+    return FingerprintPair(
+        receipt_fingerprint=hash_text(fp_input, truncate=16),
+        full_fingerprint=hash_text(fp_input),
+    )
+
+
+def _fingerprint_input(
+    receipt: dict, profile: str, expand_checks: Optional[bool],
+) -> Optional[str]:
+    """Fingerprint input; ``expand_checks=None`` applies the §4.3 rule."""
     def _hash_obj(obj) -> str:
         return hash_receipt_obj(obj, profile=profile)
 
@@ -70,7 +128,11 @@ def compute_fingerprint_input(
     checks_version = receipt.get("checks_version", "")
 
     checks = receipt.get("checks", [])
-    has_enforcement_fields = any(c.get("triggered_by") is not None for c in checks)
+    if expand_checks is None:
+        # Spec §4.3: expanded set iff some check has a non-null triggered_by.
+        has_enforcement_fields = any(c.get("triggered_by") is not None for c in checks)
+    else:
+        has_enforcement_fields = expand_checks
     if has_enforcement_fields:
         checks_data = [
             {

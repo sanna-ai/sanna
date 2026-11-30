@@ -19,7 +19,11 @@ from typing import Optional
 
 from jsonschema import validate, ValidationError
 
-from .fingerprint import compute_fingerprints
+from .fingerprint import (
+    compute_fingerprints,
+    checks_trigger_selection_ambiguous,
+    compute_null_trigger_presence_fingerprints,
+)
 from .hashing import (
     hash_text,
     hash_obj,
@@ -469,6 +473,21 @@ def _verify_fingerprint_v013(
         return (False, "", "")
     expected_short = receipt.get("receipt_fingerprint", "")
     expected_full = receipt.get("full_fingerprint", "")
+    if checks_trigger_selection_ambiguous(receipt):
+        # Spec §4.3.1: every triggered_by is null or omitted and at least one
+        # is an explicit null. Either supported selection rule may have been
+        # used; the full fingerprint is REQUIRED and BOTH fingerprints must
+        # match one rule's pair under this single profile.
+        presence = compute_null_trigger_presence_fingerprints(receipt, profile)
+        if expected_full:
+            for pair in (result, presence):
+                if (
+                    pair is not None
+                    and pair.receipt_fingerprint == expected_short
+                    and pair.full_fingerprint == expected_full
+                ):
+                    return (True, pair.receipt_fingerprint, expected_short)
+        return (False, result.receipt_fingerprint, expected_short)
     matches = result.receipt_fingerprint == expected_short
     if expected_full and result.full_fingerprint != expected_full:
         matches = False
