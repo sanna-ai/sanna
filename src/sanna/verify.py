@@ -1294,6 +1294,53 @@ def verify_constitution_hash(receipt: dict) -> list:
     return errors
 
 
+_STATUS_EVIDENCE_HASH_PATTERN = re.compile(r"[a-f0-9]{64}")
+
+
+def verify_constitution_status_binding(receipt: dict) -> list:
+    """CFC-C (spec Sections 2.23.4 and 4.6): bind halt evidence to the cited policy.
+
+    When ``enforcement.constitution_status_evidence`` is present (a non-null
+    value), its ``constitution_policy_hash`` must be a 64-char lowercase
+    SHA-256 hex string exactly equal to ``constitution_ref.policy_hash``. A
+    malformed evidence object or a missing, malformed or different reference
+    is an error. Absent or null evidence is out of scope (no errors), matching
+    the schema's CFC-B/CFC-D treatment of null evidence. Purely local: no
+    policy or network lookup.
+    """
+    enforcement = receipt.get("enforcement")
+    if not isinstance(enforcement, dict):
+        return []
+    evidence = enforcement.get("constitution_status_evidence")
+    if evidence is None:
+        return []
+
+    prefix = "CFC-C (spec Section 2.23.4): "
+    if not isinstance(evidence, dict):
+        return [f"{prefix}enforcement.constitution_status_evidence must be an object"]
+    evidence_hash = evidence.get("constitution_policy_hash")
+    if not isinstance(evidence_hash, str) or not _STATUS_EVIDENCE_HASH_PATTERN.fullmatch(evidence_hash):
+        return [
+            f"{prefix}enforcement.constitution_status_evidence.constitution_policy_hash "
+            "is missing or malformed (expected 64 lowercase hex chars)"
+        ]
+    constitution_ref = receipt.get("constitution_ref")
+    ref_hash = (
+        constitution_ref.get("policy_hash") if isinstance(constitution_ref, dict) else None
+    )
+    if not isinstance(ref_hash, str) or not ref_hash:
+        return [
+            f"{prefix}constitution status evidence is present but the receipt has no "
+            "constitution_ref.policy_hash to bind it to"
+        ]
+    if ref_hash != evidence_hash:
+        return [
+            f"{prefix}enforcement.constitution_status_evidence.constitution_policy_hash "
+            f"'{evidence_hash}' does not equal constitution_ref.policy_hash '{ref_hash}'"
+        ]
+    return []
+
+
 def verify_constitution_chain(
     receipt: dict,
     constitution_path: str,
@@ -1687,6 +1734,10 @@ def verify_receipt(
     # 2c. Constitution hash format check
     constitution_errors = verify_constitution_hash(receipt)
     errors.extend(constitution_errors)
+
+    # 2d. CFC-C halt-evidence binding (spec §2.23.4, §4.6). Only fires when
+    # constitution status evidence is present; any error blocks a valid verdict.
+    errors.extend(verify_constitution_status_binding(receipt))
 
     # 3a. v1.3+ minimum-required-fields assertion (SAN-213)
     _cv_str = receipt.get("checks_version", "")
