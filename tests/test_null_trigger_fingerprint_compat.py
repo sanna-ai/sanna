@@ -33,7 +33,7 @@ from sanna.verify import (
 
 HERE = Path(__file__).resolve().parent
 NULL_TRIGGER = HERE / "fixtures" / "null_trigger"
-ISSUER_PUB = NULL_TRIGGER / "issuer.pub"
+ISSUER_PUB = HERE / ".test_keys" / "null-trigger-issuer.pub"
 SPEC_FIXTURES = HERE.parent / "spec" / "fixtures"
 SPEC_AUTHOR_PUB = SPEC_FIXTURES / "keypairs" / "test-author.pub"
 
