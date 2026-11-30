@@ -12,6 +12,7 @@ in SAN-206.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal, Optional
 
 from .constitution import Constitution
@@ -45,6 +46,8 @@ def generate_manifest(
     mcp_tools: Optional[list[str]] = None,
     surfaces: Optional[list[str]] = None,
     content_mode: Optional[str] = None,
+    *,
+    cli_interceptor_active: bool = False,
 ) -> dict[str, Any]:
     """Generate the com.sanna.manifest extension dict for a session.
 
@@ -62,6 +65,14 @@ def generate_manifest(
         content_mode: Optional content mode. "redacted" applies
             v1.5 Section 2.14 (post-SAN-377) redaction. "hashes_only"
             replaces names with SHA-256 hex via canonical hash_text.
+        cli_interceptor_active: Set only by an activated CLI interceptor
+            (enforcement_surface ``cli_interceptor``). When the constitution
+            declares no ``cli_permissions`` block, the evaluator allows every
+            invocation, so the cli surface then describes that effective
+            default: empty lists, no reasons, ``mode: "permissive"`` -- the
+            same bytes (and content-mode treatment) as a declared empty
+            permissive block. Default False: generic callers keep omitting
+            an undeclared cli surface. No effect when the block is declared.
 
     Returns:
         A dict with keys: version, composition_basis, surfaces. surfaces
@@ -74,7 +85,7 @@ def generate_manifest(
     if mcp_tools is not None:
         surfaces_dict["mcp"] = _generate_mcp_surface(constitution, mcp_tools)
 
-    if constitution is not None and constitution.cli_permissions is not None:
+    if constitution is not None and (constitution.cli_permissions is not None or cli_interceptor_active):
         surfaces_dict["cli"] = _generate_cli_surface(constitution)
 
     if constitution is not None and constitution.api_permissions is not None:
@@ -142,43 +153,127 @@ def _generate_mcp_surface(
     }
 
 
-def _generate_cli_surface(constitution: Constitution) -> dict[str, Any]:
-    """Build the CLI surface sub-object from constitution.cli_permissions."""
+# Separator between an executable name and a rule position in a qualified
+# CLI selector (spec Section 2.20.4). Constitution validation rejects path
+# separators in cli_permissions binaries, so a bare executable token never
+# contains it and a qualified selector always does.
+CLI_SELECTOR_SEPARATOR = "/"
+
+# Executable names spelled out in a qualified selector: the RFC 3986
+# unreserved ASCII set. Every qualified selector is therefore ASCII and
+# unchanged by hash_text canonicalization (NFC, line endings, whitespace
+# strip), so code point (Python) and UTF-16 (JavaScript) sorts agree and
+# hashes_only entries stay distinct. Any other name, including every
+# non-ASCII name, is qualified index-only as "/<index>".
+_CLI_SELECTOR_SPELLED_BINARY = re.compile(r"[A-Za-z0-9._~-]+")
+
+
+def _qualified_cli_selector(binary: Any, index: int) -> str:
+    if isinstance(binary, str) and _CLI_SELECTOR_SPELLED_BINARY.fullmatch(binary):
+        return f"{binary}{CLI_SELECTOR_SEPARATOR}{index}"
+    return f"{CLI_SELECTOR_SEPARATOR}{index}"
+
+
+def _cli_rule_suppression_reason(
+    authority: str, escalation_visibility: str
+) -> Optional[str]:
+    """Suppression reason for one CLI rule, or None when it is delivered."""
+    if authority == "cannot_execute":
+        return SUPPRESSION_REASON_CANNOT_EXECUTE
+    if authority == "must_escalate" and escalation_visibility == "suppressed":
+        return SUPPRESSION_REASON_ESCALATION_SUPPRESSED
+    return None
+
+
+def cli_rule_selectors(
+    constitution: Constitution,
+) -> list[tuple[str, Optional[str]]]:
+    """Session manifest selector and suppression reason for each CLI rule.
+
+    Spec Section 2.20.4. The result is aligned by position with
+    ``constitution.cli_permissions.commands``; the reason is None when the
+    rule is delivered. An unreserved ASCII executable name
+    (``[A-Za-z0-9._~-]+``) whose rules all share one listing (delivered, or
+    suppressed for the same reason) keeps its bare name as the selector for
+    each of them, which is the historical token; those rules deliberately
+    share it. Otherwise each of its rules is qualified by its 0-based
+    position in ``cli_permissions.commands``: ``<binary>/<index>`` when the
+    name is unreserved ASCII (e.g. ``echo/2``), else index-only ``/<index>``
+    (also for a non-ASCII name only one rule uses, so every selector is
+    portable ASCII). Rule ids and argv patterns are
+    not part of a selector. A selector names declared rules; it does not by
+    itself grant or deny every argument list for the executable.
+    """
     cp = constitution.cli_permissions
     if cp is None:
-        return {
-            "patterns_delivered": [],
-            "patterns_suppressed": [],
-            "suppression_reasons": {},
-            "mode": "strict",
-        }
+        return []
 
     ab = constitution.authority_boundaries
     escalation_visibility = ab.escalation_visibility if ab is not None else "visible"
 
-    delivered: list[str] = []
-    suppressed: list[str] = []
-    suppression_reasons: dict[str, str] = {}
-    for cmd in cp.commands:
-        pattern = cmd.binary
-        authority = getattr(cmd, "authority", "can_execute")
-        if authority == "cannot_execute":
-            suppressed.append(pattern)
-            suppression_reasons[pattern] = SUPPRESSION_REASON_CANNOT_EXECUTE
-        elif authority == "must_escalate":
-            if escalation_visibility == "suppressed":
-                suppressed.append(pattern)
-                suppression_reasons[pattern] = SUPPRESSION_REASON_ESCALATION_SUPPRESSED
-            else:
-                delivered.append(pattern)
+    reasons = [
+        _cli_rule_suppression_reason(
+            getattr(cmd, "authority", "can_execute"), escalation_visibility
+        )
+        for cmd in cp.commands
+    ]
+    listings: dict[Any, set[Optional[str]]] = {}
+    for cmd, reason in zip(cp.commands, reasons):
+        listings.setdefault(cmd.binary, set()).add(reason)
+
+    selectors: list[tuple[str, Optional[str]]] = []
+    for index, (cmd, reason) in enumerate(zip(cp.commands, reasons)):
+        binary = cmd.binary
+        if (
+            isinstance(binary, str)
+            and _CLI_SELECTOR_SPELLED_BINARY.fullmatch(binary)
+            and len(listings[binary]) == 1
+        ):
+            selector = binary
         else:
-            delivered.append(pattern)
+            selector = _qualified_cli_selector(binary, index)
+        selectors.append((selector, reason))
+    return selectors
+
+
+def suppressed_cli_rule_selectors(constitution: Constitution) -> dict[int, str]:
+    """Raw (untreated) selectors of suppressed CLI rules, keyed by position.
+
+    CLI interceptor anomaly state: an invocation is an anomaly candidate only
+    when the evaluator's first-matching rule (``command_index``) is a key
+    here. Sourced from the constitution, never from the content-mode-treated
+    manifest extension (same rationale as ``get_suppressed_patterns``).
+    """
+    return {
+        index: selector
+        for index, (selector, reason) in enumerate(cli_rule_selectors(constitution))
+        if reason is not None
+    }
+
+
+def _generate_cli_surface(constitution: Constitution) -> dict[str, Any]:
+    """Build the CLI surface sub-object from constitution.cli_permissions.
+
+    List entries are rule selectors (spec Section 2.20.4); each selector is
+    listed once.
+    """
+    cp = constitution.cli_permissions
+    delivered: set[str] = set()
+    suppressed: set[str] = set()
+    suppression_reasons: dict[str, str] = {}
+    for selector, reason in cli_rule_selectors(constitution):
+        if reason is None:
+            delivered.add(selector)
+        else:
+            suppressed.add(selector)
+            suppression_reasons[selector] = reason
 
     return {
         "patterns_delivered": sorted(delivered),
         "patterns_suppressed": sorted(suppressed),
         "suppression_reasons": suppression_reasons,
-        "mode": cp.mode,
+        # An active interceptor without CLI declarations allows calls by default.
+        "mode": cp.mode if cp is not None else "permissive",
     }
 
 
@@ -241,6 +336,17 @@ def get_suppressed_patterns(
     - cannot_execute authority -> suppressed
     - must_escalate authority + escalation_visibility == "suppressed" -> suppressed
     - any other case -> NOT suppressed (delivered or N/A)
+
+    For "cli" this returns the raw ``binary`` of every suppressed rule, a
+    coarser view than the manifest's per-rule selectors (Section 2.20.4):
+    an executable with both allowed and suppressed argv rules is returned
+    here even though some of its invocations are allowed, and its names are
+    not manifest list entries (the manifest may spell them ``echo/1`` or
+    index-only ``/1``). Do not match these against manifest lists or treat
+    membership as "every invocation is denied". The CLI interceptor keys
+    anomaly decisions on the evaluator's matched rule via
+    ``suppressed_cli_rule_selectors``; this helper is unchanged for existing
+    callers.
 
     Args:
         constitution: The constitution dataclass with cli_permissions /

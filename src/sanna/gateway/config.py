@@ -49,6 +49,10 @@ _UNUSED_CONFIG_FIELDS = frozenset({"transport", "receipt_store_mode"})
 # Valid policy values for default_policy and per-tool overrides
 _VALID_POLICIES = frozenset({"can_execute", "must_escalate", "cannot_execute"})
 
+# Receipt content_mode / content_mode_source values (receipt schema enums).
+VALID_CONTENT_MODES = ("full", "redacted", "hashes_only")
+VALID_CONTENT_MODE_SOURCES = ("local_config", "cloud_tenant", "override")
+
 # Pattern for ${VAR_NAME} interpolation
 _ENV_VAR_PATTERN = re.compile(r"\$\{([^}]+)\}")
 
@@ -366,7 +370,23 @@ def load_gateway_config(config_path: str) -> GatewayConfig:
         )
 
     # -- content_mode --
-    content_mode = str(gw_raw.get("content_mode", ""))
+    # Omitted (or null) keeps the default: no content_mode declaration.
+    # Any explicit value must be a recognized mode; an unrecognized one is
+    # rejected here rather than silently persisting raw content.
+    content_mode_raw = gw_raw.get("content_mode")
+    if content_mode_raw is None:
+        content_mode = ""
+    elif (
+        isinstance(content_mode_raw, str)
+        and content_mode_raw in VALID_CONTENT_MODES
+    ):
+        content_mode = content_mode_raw
+    else:
+        raise GatewayConfigError(
+            f"Invalid content_mode: {content_mode_raw!r}. "
+            f"Must be one of: {', '.join(VALID_CONTENT_MODES)} "
+            "(or omitted)"
+        )
 
     # -- downstream section --
     ds_raw = raw.get("downstream")

@@ -9,12 +9,14 @@ import json
 import os
 import re
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from .receipt import generate_receipt, receipt_to_dict, SannaReceipt, TOOL_VERSION
-from .utils.safe_json import safe_json_load, safe_json_loads
-from .verify import verify_receipt, verify_receipt_set, load_schema, VerificationResult
+from .utils.safe_json import load_receipt_json_file, safe_json_load, safe_json_loads
+from .verify import (
+    verify_receipt, verify_receipt_set, load_schema, VerificationResult, DuplicateReceiptIdError,
+)
 
 
 # =============================================================================
@@ -118,7 +120,9 @@ def main_generate():
 # VERIFY CLI
 # =============================================================================
 
-VERIFIER_VERSION = "0.3.0"
+# The verifier ships inside the SDK package; report the SDK version so an
+# operator can confirm the installed artifact with `sanna-verify --version`.
+VERIFIER_VERSION = TOOL_VERSION
 
 
 # =============================================================================
@@ -199,6 +203,8 @@ def format_verify_summary(result: VerificationResult, receipt: dict, signature_s
     sig = signature_status or {}
     if sig.get("verified"):
         sig_line = "✓ Verified"
+    elif sig.get("present") and sig.get("checked"):
+        sig_line = "✗ FAILED (does not verify against --public-key)"
     elif sig.get("present") and not sig.get("verified"):
         sig_line = "⚠ UNVERIFIED (provide --public-key to verify)"
     else:
@@ -303,9 +309,17 @@ def format_verify_summary(result: VerificationResult, receipt: dict, signature_s
         lines.append(f"  Action    (Hash C): {ah[:24]}... {ah_icon}")
 
         if tv.input_hash_match is True:
-            lines.append(f"  Input hash: ✓ matches content")
+            shape = (
+                " (historical TypeScript {tool_name, arguments} shape)"
+                if tv.input_hash_shape == "historical_ts" else ""
+            )
+            lines.append(f"  Input hash: ✓ matches content{shape}")
         elif tv.input_hash_match is False:
             lines.append(f"  Input hash: ✗ MISMATCH (stored vs recomputed)")
+        elif tv.input_recompute_skipped:
+            lines.append(
+                f"  Input hash: not recomputed ({tv.input_recompute_skipped})"
+            )
 
         if tv.gateway_boundary_consistent:
             lines.append(f"  Binding:  Input → Reasoning → Action [VERIFIED]")
@@ -359,6 +373,95 @@ def format_verify_json(result: VerificationResult, receipt: dict) -> str:
     return json.dumps(output, indent=2)
 
 
+def _receipt_signature_status(receipt: dict, public_key_path: str | None) -> tuple[bool, bool]:
+    """Return ``(present, verified)`` for a receipt's Ed25519 signature.
+
+    ``present`` mirrors what the shared verifier reads: a ``receipt_signature``
+    object carrying a non-empty ``signature`` string (the only field the
+    receipt schema permits for the signature value). ``verified`` is True only
+    when a public key was supplied and the shared cryptographic verifier
+    (:func:`sanna.crypto.verify_receipt_signature`) actually succeeded. It is
+    independent of other verification outcomes, so a genuinely signed receipt
+    that fails a privacy or semantic check still reports its true signature
+    status while remaining invalid overall.
+    """
+    sig_block = receipt.get("receipt_signature")
+    present = (
+        isinstance(sig_block, dict)
+        and isinstance(sig_block.get("signature"), str)
+        and bool(sig_block.get("signature"))
+    )
+    if not present or public_key_path is None:
+        return present, False
+
+    from .crypto import verify_receipt_signature
+    try:
+        verified = verify_receipt_signature(receipt, public_key_path) is True
+    except (OSError, ValueError, TypeError):
+        # Unloadable key: never report verified. verify_receipt() surfaces
+        # the key error itself on the paths where it reaches signature checks.
+        verified = False
+    return present, verified
+
+
+def _apply_signature_policy(
+    result: VerificationResult,
+    receipt: dict,
+    public_key_path: str | None,
+    strict: bool,
+) -> tuple[VerificationResult, bool, bool]:
+    """Apply the CLI signature / ``--strict`` policy to one receipt's result.
+
+    Shared by single-receipt and ``--receipt-set`` modes so every set member
+    gets exactly the single-receipt treatment. Returns
+    ``(result, signature_present, signature_verified)``.
+    """
+    has_signature, sig_verified = _receipt_signature_status(receipt, public_key_path)
+
+    if strict:
+        if not has_signature:
+            result = replace(
+                result, valid=False, exit_code=5,
+                errors=result.errors + ["--strict: Receipt is unsigned. Provide a signed receipt."],
+            )
+        elif not public_key_path:
+            result = replace(
+                result, valid=False, exit_code=5,
+                errors=result.errors + ["--strict: Receipt is signed but no --public-key provided."],
+            )
+        elif not sig_verified:
+            # Signed and a key was supplied, but the Ed25519 check did not
+            # succeed (wrong key, tampered content, or verification skipped
+            # by an earlier failure). Keep any more specific failure code.
+            result = replace(
+                result, valid=False, exit_code=result.exit_code or 5,
+                errors=result.errors + [
+                    "--strict: Receipt signature did not verify against the provided --public-key."
+                ],
+            )
+    elif has_signature and not public_key_path:
+        result = replace(
+            result,
+            warnings=result.warnings + ["Receipt is signed but no --public-key provided. Signature UNVERIFIED."],
+        )
+    return result, has_signature, sig_verified
+
+
+def _verify_json_payload(
+    result: VerificationResult,
+    receipt: dict,
+    signature_present: bool,
+    signature_verified: bool,
+    strict: bool,
+) -> dict:
+    """``--format json`` object for one receipt (with signature status)."""
+    parsed = safe_json_loads(format_verify_json(result, receipt))
+    parsed["signature_present"] = signature_present
+    parsed["signature_verified"] = signature_verified
+    parsed["strict_mode"] = strict
+    return parsed
+
+
 def main_verify():
     """Entry point for sanna-verify command."""
     # Dispatch to aarm subcommand when invoked as `sanna-verify aarm ...`
@@ -381,7 +484,8 @@ def main_verify():
     parser.add_argument("--strict", action="store_true",
                        help="Require receipt signature verification (fail if unsigned or no key)")
     parser.add_argument("--receipt-set", metavar="PATTERN",
-                       help="Directory or glob pattern of receipt JSON files; invokes verify_receipt_set() for cross-receipt checks (SAN-358)")
+                       help="Directory or glob pattern of receipt JSON files; invokes verify_receipt_set() for cross-receipt checks (SAN-358). "
+                            "--public-key, --strict and the constitution options apply to every member")
     parser.add_argument("--json-detailed", action="store_true",
                        help="Emit per-check machine-actionable JSON verdict (SAN-358 customer-equipping)")
     parser.add_argument("--version", action="version", version=f"sanna-verify {VERIFIER_VERSION}")
@@ -392,6 +496,12 @@ def main_verify():
     # --receipt-set mode: cross-receipt verification (SAN-358)
     # ------------------------------------------------------------------
     if args.receipt_set:
+        if args.receipt:
+            print(
+                "Error: Provide either a receipt file path or --receipt-set, not both",
+                file=sys.stderr,
+            )
+            return 5
         return _main_verify_receipt_set(args)
 
     # ------------------------------------------------------------------
@@ -401,10 +511,10 @@ def main_verify():
         print("Error: Provide a receipt file path or use --receipt-set", file=sys.stderr)
         return 5
 
-    # Load receipt
+    # Load receipt: strict UTF-8, exact integers, no non-integers, no
+    # duplicate keys (single-receipt file admission only).
     try:
-        with open(args.receipt) as f:
-            receipt = safe_json_load(f)
+        receipt = load_receipt_json_file(args.receipt)
     except FileNotFoundError:
         print(f"Error: Receipt file not found: {args.receipt}", file=sys.stderr)
         return 5
@@ -429,63 +539,23 @@ def main_verify():
     )
 
     # Signature awareness (HIGH-05)
-    has_signature = bool(receipt.get("receipt_signature", {}).get("value"))
-    sig_verified = args.public_key is not None and has_signature and result.valid
-
-    if args.strict:
-        if not has_signature:
-            result = VerificationResult(
-                valid=False,
-                exit_code=5,
-                errors=result.errors + ["--strict: Receipt is unsigned. Provide a signed receipt."],
-                warnings=result.warnings,
-                computed_fingerprint=result.computed_fingerprint,
-                expected_fingerprint=result.expected_fingerprint,
-                computed_status=result.computed_status,
-                expected_status=result.expected_status,
-                checks=result.checks,
-            )
-        elif not args.public_key:
-            result = VerificationResult(
-                valid=False,
-                exit_code=5,
-                errors=result.errors + ["--strict: Receipt is signed but no --public-key provided."],
-                warnings=result.warnings,
-                computed_fingerprint=result.computed_fingerprint,
-                expected_fingerprint=result.expected_fingerprint,
-                computed_status=result.computed_status,
-                expected_status=result.expected_status,
-                checks=result.checks,
-            )
-    elif has_signature and not args.public_key:
-        result = VerificationResult(
-            valid=result.valid,
-            exit_code=result.exit_code,
-            errors=result.errors,
-            warnings=result.warnings + ["Receipt is signed but no --public-key provided. Signature UNVERIFIED."],
-            computed_fingerprint=result.computed_fingerprint,
-            expected_fingerprint=result.expected_fingerprint,
-            computed_status=result.computed_status,
-            expected_status=result.expected_status,
-            checks=result.checks,
-        )
+    result, has_signature, sig_verified = _apply_signature_policy(
+        result, receipt, args.public_key, args.strict,
+    )
 
     # Output
     if getattr(args, "json_detailed", False):
         _print_json_detailed(result, receipt)
     elif args.format == "json":
-        output = format_verify_json(result, receipt)
-        # Add signature status to JSON output
-        import json as _json
-        parsed = safe_json_loads(output)
-        parsed["signature_present"] = has_signature
-        parsed["signature_verified"] = sig_verified
-        parsed["strict_mode"] = args.strict
-        print(_json.dumps(parsed, indent=2))
+        print(json.dumps(
+            _verify_json_payload(result, receipt, has_signature, sig_verified, args.strict),
+            indent=2,
+        ))
     else:
         print(format_verify_summary(result, receipt, signature_status={
             "present": has_signature,
             "verified": sig_verified,
+            "checked": args.public_key is not None,
             "strict": args.strict,
         }))
 
@@ -519,8 +589,14 @@ def _print_json_detailed(result: VerificationResult, receipt: dict) -> None:
 
 
 def _main_verify_receipt_set(args) -> int:
-    """Handle --receipt-set mode: cross-receipt verification (SAN-358)."""
-    import json as _json
+    """Handle --receipt-set mode: cross-receipt verification (SAN-358).
+
+    Every member is verified with the same options as single-receipt mode
+    (``--public-key``, ``--constitution``, ``--constitution-public-key``,
+    ``--approver-public-key``) and then gets the same signature / ``--strict``
+    policy. One trusted ``--public-key`` applies to all members; keys are not
+    resolved per receipt. The exit code is the worst member exit code.
+    """
     import glob as _glob_mod
 
     pattern = args.receipt_set
@@ -549,24 +625,61 @@ def _main_verify_receipt_set(args) -> int:
         print(f"Error: Schema not found: {e}", file=sys.stderr)
         return 5
 
-    results = verify_receipt_set(receipts, schema=schema)
+    try:
+        results = verify_receipt_set(
+            receipts, schema=schema,
+            public_key_path=args.public_key,
+            constitution_path=args.constitution,
+            constitution_public_key_path=args.constitution_public_key,
+            approver_public_key_path=args.approver_public_key,
+        )
+    except DuplicateReceiptIdError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 5
+    except (OSError, ValueError) as e:
+        print(f"Error: Receipt set verification failed: {e}", file=sys.stderr)
+        return 5
 
     worst_exit = 0
-    for receipt_id, result in results.items():
-        if getattr(args, "json_detailed", False):
-            receipt = next(
-                (r for r in receipts if r.get("receipt_id") == receipt_id), {}
-            )
+    members = []
+    for receipt in receipts:
+        receipt_id = receipt.get("receipt_id", "")
+        result, has_signature, sig_verified = _apply_signature_policy(
+            results[receipt_id], receipt, args.public_key, args.strict,
+        )
+        members.append((receipt_id, receipt, result, has_signature, sig_verified))
+        if result.exit_code > worst_exit:
+            worst_exit = result.exit_code
+
+    valid_count = sum(1 for m in members if m[2].valid)
+
+    if getattr(args, "json_detailed", False):
+        for _rid, receipt, result, _p, _v in members:
             _print_json_detailed(result, receipt)
-        else:
+    elif args.format == "json":
+        print(json.dumps({
+            "valid": worst_exit == 0,
+            "exit_code": worst_exit,
+            "receipt_count": len(members),
+            "valid_count": valid_count,
+            "strict_mode": args.strict,
+            "receipts": [
+                _verify_json_payload(result, receipt, present, verified, args.strict)
+                for _rid, receipt, result, present, verified in members
+            ],
+        }, indent=2))
+    else:
+        for receipt_id, _r, result, _p, _v in members:
             overall = "PASS" if result.valid else "FAIL"
             print(f"{receipt_id}: {overall}")
             for err in result.errors:
                 print(f"  ERROR: {err}")
             for warn in result.warnings:
                 print(f"  WARN:  {warn}")
-        if result.exit_code > worst_exit:
-            worst_exit = result.exit_code
+        print(
+            f"Receipt set: {'PASS' if worst_exit == 0 else 'FAIL'} "
+            f"({valid_count}/{len(members)} receipt(s) valid)"
+        )
 
     return worst_exit
 
@@ -646,6 +759,7 @@ def main_hash_constitution():
 
     # Hash only (no Ed25519)
     signed = sign_constitution(constitution)
+    _warn_if_approval_no_longer_binds(signed)
 
     # Determine output path
     if args.output:
@@ -669,6 +783,24 @@ def main_hash_constitution():
     print(f"  sanna-sign-constitution {output_path} --private-key <your-key-id>.key")
 
     return 0
+
+
+def _warn_if_approval_no_longer_binds(constitution) -> None:
+    """Warn (stderr) when a carried-over approval does not bind this revision.
+
+    Re-signing, a change of signing key/authority, or hash-only re-hashing
+    produces a new revision; the old record is kept for inspection but is
+    no longer valid approval anywhere in the SDK.
+    """
+    from .constitution import classify_approval_binding
+    binding = classify_approval_binding(constitution)
+    if binding is not None and not binding.binds_current_revision:
+        print(
+            "Warning: the existing approval record no longer binds this newly "
+            "signed revision and is no longer valid approval. Re-approve with: "
+            "sanna-approve-constitution <file> --approver-key <key> ...",
+            file=sys.stderr,
+        )
 
 
 def main_sign_constitution():
@@ -734,6 +866,15 @@ def main_sign_constitution():
                 print(f"  Scheme:     {sig.scheme}")
         else:
             print("  Status:     UNSIGNED")
+        from .constitution import classify_approval_binding
+        binding = classify_approval_binding(constitution)
+        if binding is None:
+            print("  Approval:   none")
+        else:
+            rec = constitution.approval.current
+            print(f"  Approval:   {rec.status} by {rec.approver_id} — scope {binding.scope}")
+            if not binding.binds_current_revision:
+                print(f"              {binding.describe()}")
         print("=" * 50)
         print()
         print("Validation: PASSED")
@@ -749,6 +890,7 @@ def main_sign_constitution():
         private_key_path=args.private_key,
         signed_by=args.signed_by,
     )
+    _warn_if_approval_no_longer_binds(signed)
 
     # Determine output path and format
     if args.output:
@@ -884,9 +1026,22 @@ def main_verify_constitution():
             return 1
 
         from .crypto import verify_constitution_full
+        from .constitution import sections_unsigned_by_v1
         valid = verify_constitution_full(constitution, args.public_key)
         if not valid:
-            print("Signature: FAILED — signature does not match public key.", file=sys.stderr)
+            unsigned = (
+                sections_unsigned_by_v1(constitution)
+                if sig.scheme == "constitution_sig_v1" else []
+            )
+            if unsigned:
+                print(
+                    "Signature: FAILED — constitution_sig_v1 does not cover "
+                    f"{', '.join(unsigned)}; these rules are unsigned. Re-sign "
+                    "with sanna-sign-constitution (constitution_sig_v2).",
+                    file=sys.stderr,
+                )
+            else:
+                print("Signature: FAILED — signature does not match public key.", file=sys.stderr)
             return 1
         print(f"Signature: VALID (key_id={sig.key_id}, scheme={sig.scheme})")
     else:
@@ -1067,6 +1222,9 @@ def main_verify_bundle():
                 ],
                 "receipt_summary": result.receipt_summary,
                 "errors": result.errors,
+                "warnings": result.warnings,
+                "revision_linkage": result.revision_linkage,
+                "approval_evidence": result.approval_evidence,
             }
             print(json.dumps(output, indent=2))
         else:
@@ -1079,6 +1237,8 @@ def main_verify_bundle():
                 elif not check.passed:
                     line += f" — {check.detail}"
                 print(line)
+            for warning in result.warnings:
+                print(f"  ! WARNING: {warning}")
 
             print()
             verdict = "VALID" if result.valid else "INVALID"
@@ -1275,9 +1435,11 @@ def approve_constitution_cmd():
     parser.add_argument("--version", dest="constitution_version", required=True,
                        help="Human-readable constitution version (e.g., '1', '2.0')")
     parser.add_argument("--author-public-key",
-                       help="Path to author's Ed25519 public key for signature verification")
+                       help="Path to the trusted author's Ed25519 public key (required; "
+                            "the author signature is verified before approval)")
     parser.add_argument("--no-verify", action="store_true",
-                       help="Skip author signature verification (not recommended for production)")
+                       help="Refused: approvals require a verified v2 author signature "
+                            "(kept so existing scripts fail with a clear error)")
     parser.add_argument("--non-interactive", action="store_true",
                        help="Skip interactive confirmation (required when not run from a terminal)")
     parser.add_argument("--tool-version", action="version", version=f"sanna-approve-constitution {TOOL_VERSION}")
@@ -1330,6 +1492,8 @@ def approve_constitution_cmd():
     print(f"  Role:        {record.approver_role}")
     print(f"  Version:     {record.constitution_version}")
     print(f"  Content Hash: {record.content_hash[:16]}...")
+    from .constitution import APPROVAL_BINDING_REVISION_V1
+    print(f"  Binding:     {APPROVAL_BINDING_REVISION_V1} (exact author-signed revision)")
     print(f"  Approved At: {record.approved_at}")
     if record.previous_version_hash:
         print(f"  Previous:    {record.previous_version_hash[:16]}...")

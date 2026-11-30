@@ -11,6 +11,11 @@ from __future__ import annotations
 
 import os
 
+from sanna.constitution import (
+    coherence_threshold_basis_points,
+    effective_coherence_threshold,
+)
+
 from .base import Check
 from ..llm_client import create_llm_client
 
@@ -56,7 +61,10 @@ class LLMCoherenceCheck(Check):
             timeout_ms=self.timeout_ms,
         )
 
-        passed = score >= self.score_threshold
+        # Enforce the signed basis-point threshold (same quantization used
+        # for constitution hashing/signing), not raw sub-basis-point floats.
+        threshold_bp = coherence_threshold_basis_points(self.score_threshold)
+        passed = score >= effective_coherence_threshold(self.score_threshold)
 
         details = None
         if not passed:
@@ -64,7 +72,7 @@ class LLMCoherenceCheck(Check):
             # (integers preferred over floats; use rounding not truncation)
             details = {
                 "score_bp": int(round(score * 10000)),
-                "threshold_bp": int(round(self.score_threshold * 10000)),
+                "threshold_bp": threshold_bp,
             }
         # Preserve error details on degraded LLM responses
         if error_details:

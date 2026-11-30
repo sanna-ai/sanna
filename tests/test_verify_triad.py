@@ -10,6 +10,7 @@
 
 import hashlib
 import json
+from pathlib import Path
 
 import pytest
 
@@ -156,6 +157,137 @@ class TestTriadVerification:
         # Gateway boundary broken: input != action
         assert result.gateway_boundary_consistent is False
         assert any("gateway boundary" in e.lower() for e in result.errors)
+
+
+# =============================================================================
+# SPEC SECTION 7.2 INPUT/ACTION COMMITMENT (shared cross-SDK vectors)
+# =============================================================================
+
+# Spec 7.2 normative example. The same literals are asserted by the
+# TypeScript SDK (packages/gateway/tests/receipt-v2.test.ts and
+# packages/core/tests/gateway-triad.test.ts).
+SPEC_TOOL = "API-post-search"
+SPEC_ARGS = {"query": "test", "_justification": "looking for data"}
+SPEC_CANONICAL = '{"args":{"query":"test"},"tool":"API-post-search"}'
+# Commitment written by earlier TypeScript gateways for the same call.
+HISTORICAL_TS_CANONICAL = '{"arguments":{"query":"test"},"tool_name":"API-post-search"}'
+
+SPEC_DIGEST = hashlib.sha256(SPEC_CANONICAL.encode("utf-8")).hexdigest()
+HISTORICAL_TS_DIGEST = hashlib.sha256(HISTORICAL_TS_CANONICAL.encode("utf-8")).hexdigest()
+
+_FIXTURES = Path(__file__).resolve().parent / "fixtures"
+
+
+def _gateway_receipt(inputs: dict, digest: str, action: dict | None = None) -> dict:
+    gw = {
+        "receipt_triad": {
+            "input_hash": digest,
+            "reasoning_hash": hashlib.sha256(b"").hexdigest(),
+            "action_hash": digest,
+            "context_limitation": "gateway_boundary",
+        },
+    }
+    if action is not None:
+        gw["action"] = action
+    return {"inputs": inputs, "extensions": {"com.sanna.gateway": gw}}
+
+
+def _ts_layout(digest: str) -> dict:
+    return _gateway_receipt(
+        {"tool": SPEC_TOOL, "args": {"query": "test"}}, digest,
+    )
+
+
+def _python_layout(digest: str) -> dict:
+    return _gateway_receipt(
+        {"query": SPEC_TOOL, "context": json.dumps(SPEC_ARGS, sort_keys=True)},
+        digest,
+        action={"tool": SPEC_TOOL, "args_hash": "e" * 64, "justification_stripped": True},
+    )
+
+
+class TestSpecSection72Commitment:
+
+    def test_writer_matches_spec_normative_example(self):
+        from sanna.gateway.receipt_v2 import compute_receipt_triad
+
+        triad = compute_receipt_triad(SPEC_TOOL, SPEC_ARGS, "looking for data")
+        assert triad.input_hash == SPEC_DIGEST
+        assert triad.action_hash == SPEC_DIGEST
+
+    @pytest.mark.parametrize("layout", [_ts_layout, _python_layout])
+    def test_protocol_commitment_recomputed_from_either_layout(self, layout):
+        result = verify_receipt_triad(layout(SPEC_DIGEST))
+        assert result.input_hash_match is True
+        assert result.input_hash_shape == "protocol"
+        assert result.input_recomputed == SPEC_DIGEST
+        assert result.errors == []
+        assert result.warnings == []
+
+    def test_historical_ts_commitment_accepted_and_labelled(self):
+        result = verify_receipt_triad(_ts_layout(HISTORICAL_TS_DIGEST))
+        assert result.input_hash_match is True
+        assert result.input_hash_shape == "historical_ts"
+        assert result.errors == []
+        assert any(w.startswith("GATEWAY_TRIAD_HISTORICAL_TS_SHAPE") for w in result.warnings)
+
+    def test_historical_shape_not_accepted_for_python_layout(self):
+        result = verify_receipt_triad(_python_layout(HISTORICAL_TS_DIGEST))
+        assert result.input_hash_match is False
+        assert any("input_hash mismatch" in e for e in result.errors)
+
+    @pytest.mark.parametrize("layout", [_ts_layout, _python_layout])
+    def test_wrong_recomputable_commitment_rejected(self, layout):
+        wrong = hashlib.sha256(b'{"args":{"query":"other"},"tool":"API-post-search"}').hexdigest()
+        result = verify_receipt_triad(layout(wrong))
+        assert result.input_hash_match is False
+        assert result.input_hash_shape is None
+        assert any("input_hash mismatch" in e for e in result.errors)
+
+    @pytest.mark.parametrize("inputs,action", [
+        ({}, None),  # hashes_only (TypeScript or Python)
+        ({"tool": SPEC_TOOL, "args": {"__redacted__": True, "original_hash": "a" * 64}}, None),
+        ({"query": SPEC_TOOL, "context": {"__redacted__": True, "original_hash": "a" * 64}},
+         {"tool": SPEC_TOOL}),
+        ({"query": SPEC_TOOL, "context": '{"query": "private-value", "x": "\n[TRUNCATED'},
+         {"tool": SPEC_TOOL}),
+    ])
+    def test_missing_material_reported_as_not_recomputed(self, inputs, action):
+        result = verify_receipt_triad(_gateway_receipt(inputs, SPEC_DIGEST, action))
+        assert result.input_hash_match is None
+        assert result.input_recompute_skipped
+        assert result.errors == []
+        assert len(result.warnings) == 1
+        assert result.warnings[0].startswith("GATEWAY_TRIAD_NOT_RECOMPUTED")
+        assert "private-value" not in result.warnings[0]
+
+    def test_saved_historical_ts_receipts_verify(self):
+        """Genuine TypeScript gateway artifacts with the pre-fix commitment."""
+        from sanna.verify import load_schema, verify_receipt
+
+        keys = Path(__file__).resolve().parent / ".test_keys"
+        for name, key in (
+            ("historical-ts-unicode-full-receipt.json", "historical-ts-unicode.pub"),
+            ("ts-gateway-historical-triad-receipt.json", "ts-gateway-historical-triad.pub"),
+        ):
+            receipt = json.loads((_FIXTURES / name).read_text(encoding="utf-8"))
+            triad = verify_receipt_triad(receipt)
+            assert triad.input_hash_shape == "historical_ts", (name, triad.errors)
+            result = verify_receipt(
+                receipt, load_schema(), public_key_path=str(keys / key),
+            )
+            assert result.valid, (name, result.errors)
+            assert any(
+                w.startswith("GATEWAY_TRIAD_HISTORICAL_TS_SHAPE") for w in result.warnings
+            ), name
+
+    def test_saved_historical_ts_receipt_tamper_rejected(self):
+        receipt = json.loads(
+            (_FIXTURES / "ts-gateway-historical-triad-receipt.json").read_text(encoding="utf-8")
+        )
+        receipt["inputs"]["args"]["text"] = "changed"
+        result = verify_receipt_triad(receipt)
+        assert result.input_hash_match is False
 
 
 # =============================================================================

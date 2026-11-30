@@ -579,6 +579,10 @@ pip install sanna[mcp]           # MCP server + gateway
 pip install sanna[otel]          # OpenTelemetry bridge
 ```
 
+The base install contains the library and the reader/verifier CLIs. Gateway-only
+dependencies (`mcp`, `filelock`) come with the `[mcp]` extra, so install
+`sanna[mcp]` to run `sanna-gateway` / `sanna gateway`.
+
 ## Development
 
 ```bash

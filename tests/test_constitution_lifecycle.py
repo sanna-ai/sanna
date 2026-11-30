@@ -15,15 +15,20 @@ Covers:
   - Fingerprint integrity through the constitution_ref_override pipeline
 """
 
+import copy
 import json
 import re
 import tempfile
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
 
 from sanna.constitution import (
+    _approval_record_to_signable_dict,
+    approve_constitution,
+    compute_approval_revision_hash,
+    compute_content_hash,
     Boundary,
     HaltCondition,
     TrustTiers,
@@ -39,11 +44,14 @@ from sanna.constitution import (
     constitution_to_dict,
     save_constitution,
     scaffold_constitution,
+    validate_against_schema,
     CONSTITUTION_SCHEMA_VERSION,
 )
-from sanna.crypto import generate_keypair
+from sanna.crypto import (
+    generate_keypair, load_public_key, verify_constitution_full, verify_signature,
+)
 from sanna.receipt import generate_receipt, receipt_to_dict, ConstitutionProvenance, SannaReceipt
-from sanna.hashing import hash_text, hash_obj
+from sanna.hashing import canonical_json_bytes, hash_text, hash_obj
 from sanna.verify import verify_receipt, load_schema, verify_fingerprint
 from sanna.middleware import sanna_observe, SannaResult, SannaHaltError
 
@@ -456,6 +464,286 @@ class TestFileIO:
 
         loaded = load_constitution(path)
         assert loaded.policy_hash == original_policy_hash
+
+
+# =============================================================================
+# POLICY PRESERVATION THROUGH SIGN / SAVE / APPROVE / RELOAD
+# =============================================================================
+
+def _policy_data() -> dict:
+    """The single authored policy fixture for sign + approve lifecycles.
+
+    Builds on ``_sample_constitution_data()`` and sets every policy section
+    the signed form covers to a non-default value, so a dropped field cannot
+    compare equal after reload. Composition is the explicit default on
+    purpose: the v2 signed form includes the section whenever it is present.
+    """
+    data = _sample_constitution_data()
+    data.update({
+        "sanna_constitution": "1.1",
+        "version": "1.1",
+        "authority_boundaries": {
+            "cannot_execute": ["delete_records"],
+            "must_escalate": [{
+                "condition": "refunds over 100",
+                "target": {"type": "webhook", "url": "https://hooks.example.com/esc"},
+            }],
+            "can_execute": ["read_records"],
+            "escalation_visibility": "suppressed",
+            "anomaly_tracking": {"cli": True, "http": True},
+        },
+        "escalation_targets": {"default": "webhook"},
+        "composition": {"escalation_visibility": "visible"},
+        "cli_permissions": {
+            "mode": "permissive",
+            "justification_required": False,
+            "inspect_scripts": True,
+            "commands": [
+                {"id": "cli-001", "binary": "git", "authority": "can_execute",
+                 "argv_pattern": "status *", "description": "Read-only git"},
+                {"id": "cli-002", "binary": "kubectl", "authority": "must_escalate",
+                 "argv_pattern": "apply *", "escalation_target": "oncall"},
+            ],
+            "invariants": [
+                {"id": "cli-inv-001", "description": "No force push", "verdict": "warn",
+                 "pattern": "push.*--force", "condition": "no_network"},
+            ],
+        },
+        "api_permissions": {
+            "mode": "permissive",
+            "justification_required": False,
+            "endpoints": [
+                {"id": "api-001", "url_pattern": "https://api.example.com/v1/*",
+                 "authority": "can_execute", "methods": ["GET", "HEAD"],
+                 "description": "Read API"},
+                {"id": "api-002", "url_pattern": "https://admin.example.com/*",
+                 "authority": "must_escalate", "methods": ["POST"],
+                 "escalation_target": "finance"},
+            ],
+            "invariants": [
+                {"id": "api-inv-001", "description": "No tokens in URLs",
+                 "verdict": "halt", "pattern": "token="},
+            ],
+        },
+        "reasoning": {
+            "require_justification_for": ["must_escalate", "can_execute"],
+            "on_missing_justification": "escalate",
+            "on_check_error": "allow",
+            "on_api_error": "score_zero",
+            "evaluate_before_escalation": False,
+            "auto_deny_on_reasoning_failure": True,
+            "judge": {"default_provider": "anthropic", "default_model": "judge-model",
+                      "cross_provider": True},
+            "checks": {
+                "glc_002_minimum_substance": {"min_length": 42},
+                "glc_003_no_parroting": {"enabled": False, "blocklist": ["as instructed"]},
+                "glc_005_llm_coherence": {
+                    "enabled_for": ["cannot_execute"], "timeout_ms": 1500,
+                    "score_threshold": 0.75,
+                    "judge_override": {"provider": "openai", "scrutiny": "thorough"},
+                },
+            },
+        },
+    })
+    return data
+
+
+_POLICY_SECTIONS = (
+    "identity", "boundaries", "trust_tiers", "halt_conditions", "invariants",
+    "authority_boundaries", "composition", "cli_permissions", "api_permissions",
+    "trusted_sources", "version", "reasoning",
+)
+
+
+def _assert_policy_matches_authored(actual: Constitution, authored: Constitution) -> None:
+    for name in _POLICY_SECTIONS:
+        assert getattr(actual, name) == getattr(authored, name), f"{name} not preserved"
+
+
+def _read_saved(path: Path) -> dict:
+    import yaml
+    text = path.read_text()
+    return json.loads(text) if path.suffix == ".json" else yaml.safe_load(text)
+
+
+_MISSING = object()
+
+
+def _at(obj, path):
+    """Follow ``path`` into nested dicts/lists; ``_MISSING`` if absent."""
+    for key in path:
+        try:
+            obj = obj[key]
+        except (KeyError, IndexError, TypeError):
+            return _MISSING
+    return obj
+
+
+def _approval_signature_valid(record, public_key_path) -> bool:
+    signable = canonical_json_bytes(_approval_record_to_signable_dict(record))
+    return verify_signature(signable, record.approval_signature, load_public_key(str(public_key_path)))
+
+
+# (id, edit path into authored data or None for no edit, value to set there
+#  or _MISSING to delete it, path into the saved file, expected saved value
+#  or _MISSING if the key must be absent)
+_ROUND_TRIP_CASES = [
+    ("composition-absent", ("composition",), _MISSING, ("composition",), _MISSING),
+    ("composition-empty", ("composition",), {}, ("composition",),
+     {"escalation_visibility": "visible"}),
+    ("composition-suppressed", ("composition",), {"escalation_visibility": "suppressed"},
+     ("composition",), {"escalation_visibility": "suppressed"}),
+    ("anomaly-absent", ("authority_boundaries", "anomaly_tracking"), _MISSING,
+     ("authority_boundaries", "anomaly_tracking"), _MISSING),
+    ("anomaly-all-false", ("authority_boundaries", "anomaly_tracking"),
+     {"cli": False, "http": False}, ("authority_boundaries", "anomaly_tracking"), _MISSING),
+    ("anomaly-cli-only", ("authority_boundaries", "anomaly_tracking"),
+     {"cli": True, "http": False}, ("authority_boundaries", "anomaly_tracking"),
+     {"cli": True, "http": False}),
+    ("anomaly-http-only", ("authority_boundaries", "anomaly_tracking"),
+     {"cli": False, "http": True}, ("authority_boundaries", "anomaly_tracking"),
+     {"cli": False, "http": True}),
+    ("null-argv-pattern", ("cli_permissions", "commands", 0, "argv_pattern"), None,
+     ("cli_permissions", "commands", 0, "argv_pattern"), None),
+    ("null-cli-description", ("cli_permissions", "commands", 0, "description"), None,
+     ("cli_permissions", "commands", 0, "description"), None),
+    ("null-api-methods", ("api_permissions", "endpoints", 0, "methods"), None,
+     ("api_permissions", "endpoints", 0, "methods"), None),
+    ("omitted-cli-escalation-target", None, None,
+     ("cli_permissions", "commands", 0, "escalation_target"), _MISSING),
+    ("omitted-api-escalation-target", None, None,
+     ("api_permissions", "endpoints", 0, "escalation_target"), _MISSING),
+]
+
+
+class TestPolicyPreservation:
+    """Signing, saving and approval write-back must keep the authored policy
+    (CLI/API permissions, composition, anomaly tracking, reasoning), and the
+    read-back file must still verify both the author and approver signatures."""
+
+    def test_authored_fixture_is_non_trivial(self):
+        authored = parse_constitution(_policy_data())
+        assert authored.cli_permissions.commands and authored.api_permissions.endpoints
+        assert authored.composition is not None
+        assert authored.authority_boundaries.anomaly_tracking.cli is True
+        assert authored.authority_boundaries.anomaly_tracking.http is True
+        assert authored.reasoning is not None and authored.reasoning.judge is not None
+
+    @pytest.mark.parametrize("suffix", [".yaml", ".json"])
+    def test_v1_signing_of_rich_policy_is_refused_before_write(self, tmp_path, suffix):
+        """Supersedes the former rich-v1 persistence case: the frozen v1 form
+        omits CLI/API permissions and composition, so v1 signing is refused."""
+        from sanna.constitution import SannaV1SigningError
+
+        authored = parse_constitution(_policy_data())
+        priv, _ = generate_keypair(tmp_path / "author")
+        path = tmp_path / f"constitution{suffix}"
+        with pytest.raises(SannaV1SigningError, match="signing_version=2"):
+            save_constitution(
+                sign_constitution(authored, private_key_path=str(priv), signing_version=1),
+                path,
+            )
+        assert not path.exists()
+
+    @pytest.mark.parametrize("suffix", [".yaml", ".json"])
+    def test_sign_save_approve_reload_preserves_policy_and_signatures(self, tmp_path, suffix):
+        authored = parse_constitution(_policy_data())
+        author_priv, author_pub = generate_keypair(tmp_path / "author")
+        approver_priv, approver_pub = generate_keypair(tmp_path / "approver")
+        path = tmp_path / f"constitution{suffix}"
+
+        # Sign (v2 default; rich-policy v1 signing is refused, see test above):
+        # returned object and saved file both keep the authored policy.
+        signed = sign_constitution(authored, private_key_path=str(author_priv))
+        _assert_policy_matches_authored(signed, authored)
+        save_constitution(signed, path)
+        assert validate_against_schema(_read_saved(path)) == []
+
+        signed_back = load_constitution(path, validate=True)
+        _assert_policy_matches_authored(signed_back, authored)
+        assert signed_back.policy_hash == compute_constitution_hash(authored)
+        assert signed_back.provenance.signature.scheme == "constitution_sig_v2"
+        assert verify_constitution_full(signed_back, str(author_pub)) is True
+
+        # Approve (verifying the author signature) with a distinct approver key.
+        approve_constitution(
+            path, approver_priv, "jane@co.com", "VP Risk", "1",
+            author_public_key_path=str(author_pub),
+        )
+        raw = _read_saved(path)
+        assert validate_against_schema(raw) == []
+        assert raw["composition"] == {"escalation_visibility": "visible"}
+
+        approved_back = load_constitution(path, validate=True)
+        _assert_policy_matches_authored(approved_back, authored)
+        assert approved_back.provenance.signature == signed_back.provenance.signature
+        assert verify_constitution_full(approved_back, str(author_pub)) is True
+        assert verify_constitution_full(approved_back, str(approver_pub)) is False
+
+        record = approved_back.approval.current
+        assert approved_back.approval.is_approved
+        assert record.content_hash == compute_approval_revision_hash(approved_back)
+        # Approval binds the exact author-signed revision, not the narrow
+        # protocol policy_hash (which itself is unchanged by approval).
+        assert record.content_hash != compute_constitution_hash(authored)
+        assert compute_content_hash(approved_back) == compute_constitution_hash(authored)
+        assert approved_back.policy_hash == compute_constitution_hash(authored)
+        assert _approval_signature_valid(record, approver_pub) is True
+        assert _approval_signature_valid(record, author_pub) is False
+        assert _approval_signature_valid(
+            replace(record, content_hash="0" * 64), approver_pub,
+        ) is False
+
+        # Tamper: the v2 author signature binds CLI/API rules and composition.
+        cp, ap = approved_back.cli_permissions, approved_back.api_permissions
+        for tampered in (
+            replace(approved_back, cli_permissions=None),
+            replace(approved_back, cli_permissions=replace(cp, commands=cp.commands[:-1])),
+            replace(approved_back, api_permissions=None),
+            replace(approved_back, api_permissions=replace(ap, endpoints=ap.endpoints[:-1])),
+            replace(approved_back, composition=None),
+        ):
+            assert verify_constitution_full(tampered, str(author_pub)) is False
+
+    @pytest.mark.parametrize("suffix", [".yaml", ".json"])
+    @pytest.mark.parametrize(
+        "edit_path,edit_value,saved_path,expected",
+        [case[1:] for case in _ROUND_TRIP_CASES],
+        ids=[case[0] for case in _ROUND_TRIP_CASES],
+    )
+    def test_absent_default_and_null_round_trip(
+        self, tmp_path, suffix, edit_path, edit_value, saved_path, expected,
+    ):
+        """Absent vs present, defaults and explicit nulls are written exactly
+        as the signed form distinguishes them."""
+        data = _policy_data()
+        if edit_path is not None:
+            parent = _at(data, edit_path[:-1])
+            if edit_value is _MISSING:
+                del parent[edit_path[-1]]
+            else:
+                parent[edit_path[-1]] = copy.deepcopy(edit_value)
+        authored = parse_constitution(data)
+        priv, pub = generate_keypair(tmp_path / "keys")
+        path = tmp_path / f"constitution{suffix}"
+        save_constitution(sign_constitution(authored, private_key_path=str(priv)), path)
+
+        raw = _read_saved(path)
+        assert validate_against_schema(raw) == []
+        assert _at(raw, saved_path) == expected
+
+        loaded = load_constitution(path, validate=True)
+        _assert_policy_matches_authored(loaded, authored)
+        assert loaded.policy_hash == compute_constitution_hash(authored)
+        assert verify_constitution_full(loaded, str(pub)) is True
+
+    def test_unsigned_save_reload_preserves_policy(self, tmp_path):
+        authored = parse_constitution(_policy_data())
+        path = tmp_path / "constitution.yaml"
+        save_constitution(sign_constitution(authored), path)
+        loaded = load_constitution(path, validate=True)
+        _assert_policy_matches_authored(loaded, authored)
+        assert loaded.provenance.signature is None
 
 
 # =============================================================================

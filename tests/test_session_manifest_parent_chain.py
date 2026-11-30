@@ -7,6 +7,7 @@ import pytest
 
 pytest.importorskip("mcp", reason="mcp extra not installed")
 
+from sanna.redaction import RedactionConfig
 from sanna.verify_manifest import verify_session_manifest_receipt, verify_invocation_anomaly_receipt
 
 from sanna.constitution import (
@@ -71,6 +72,7 @@ def _make_gateway(constitution, captured_receipts):
     gw._suppressed_tool_names = set()
     gw._signing_key_path = None
     gw._content_mode = ""
+    gw._redaction_config = RedactionConfig()
     gw._content_mode_source = None
     gw._tool_to_downstream = {}
 
@@ -310,19 +312,31 @@ class TestGatewayAnomalyRedaction:
         hash2 = anomaly_receipts[1]["extensions"]["com.sanna.anomaly"]["attempted_tool"]
         assert hash1 == hash2, "Same tool name should hash to same value"
 
-    def test_redacted_mode_passes_verifier(self):
-        """SAN-406: redacted receipt passes verifier redaction_markers_correct check."""
+    @pytest.mark.parametrize("mode", ["redacted", "hashes_only"])
+    @pytest.mark.parametrize("arguments", [{}, {"path": "/srv/notes/tuesday.txt"}], ids=["no-args", "args"])
+    def test_protected_mode_passes_verifier(self, mode, arguments):
+        """SAN-406: protected receipts pass the verifier and retain no name/arguments."""
+        import json
+
+        from sanna.verify import _check_gateway_redaction_markers_correct
+
         captured = []
         cons = _con(cannot_execute=["delete_all"])
         gw = _make_gateway(cons, captured)
-        gw._content_mode = "redacted"
+        gw._content_mode = mode
 
         async def run():
             tool_list = gw._build_tool_list()
             await gw._emit_session_manifest(tool_list)
-            await gw._emit_invocation_anomaly("mock_delete_all", {})
+            await gw._emit_invocation_anomaly("mock_delete_all", dict(arguments))
 
         asyncio.run(run())
+
+        anomaly = next(r for r in captured if r.get("event_type") == "invocation_anomaly")
+        treated = anomaly["extensions"]["com.sanna.anomaly"]["attempted_tool"]
+        assert anomaly["inputs"] == {"query": f"tools/call name={treated}", "context": None}
+        assert "mock_delete_all" not in json.dumps(anomaly)
+        assert "tuesday" not in json.dumps(anomaly)
 
         for r in captured:
             et = r.get("event_type")
@@ -334,6 +348,25 @@ class TestGatewayAnomalyRedaction:
                 continue
             fails = [c for c in checks if c.status == "FAIL"]
             assert not fails, (
-                f"Emitted {et} receipt (redacted mode) fails verifier: "
+                f"Emitted {et} receipt ({mode} mode) fails verifier: "
                 f"{[(c.name, c.message) for c in fails]}"
             )
+            if mode == "redacted":
+                assert _check_gateway_redaction_markers_correct(r) == []
+
+    def test_full_mode_keeps_raw_name_and_arguments(self):
+        captured = []
+        gw = _make_gateway(_con(cannot_execute=["delete_all"]), captured)
+        gw._content_mode = "full"
+
+        async def run():
+            await gw._emit_session_manifest(gw._build_tool_list())
+            await gw._emit_invocation_anomaly("mock_delete_all", {"path": "/srv/notes/tuesday.txt"})
+
+        asyncio.run(run())
+
+        anomaly = next(r for r in captured if r.get("event_type") == "invocation_anomaly")
+        assert anomaly["inputs"]["query"] == "tools/call name=mock_delete_all"
+        assert anomaly["inputs"]["context"] == "{'path': '/srv/notes/tuesday.txt'}"
+        checks = verify_invocation_anomaly_receipt(anomaly, receipt_set=captured)
+        assert not [c for c in checks if c.status == "FAIL"]

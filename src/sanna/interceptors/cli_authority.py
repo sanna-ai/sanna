@@ -26,6 +26,12 @@ class CliAuthorityDecision:
     reason: str
     rule_id: Optional[str] = None
     escalation_target: Optional[str] = None
+    # Position in cli_permissions.commands of the first-matching rule whose
+    # authority produced this decision. None for mode defaults (no rule
+    # matched), invariant verdicts and script inspection. Rule ids are not
+    # used for this: a position is unique by construction, an id only when
+    # the policy passed validation. Session manifest selectors key on it.
+    command_index: Optional[int] = None
 
 
 def evaluate_cli_authority(
@@ -51,7 +57,7 @@ def evaluate_cli_authority(
 
     argv_str = " ".join(argv)
 
-    for cmd in cli_perms.commands:
+    for index, cmd in enumerate(cli_perms.commands):
         # Binary match: exact, case-sensitive
         if cmd.binary != binary:
             continue
@@ -64,6 +70,7 @@ def evaluate_cli_authority(
                     decision="halt",
                     reason=f"Binary '{binary}' matches cannot_execute rule: {cmd.id}",
                     rule_id=cmd.id,
+                    command_index=index,
                 )
             elif cmd.authority == "must_escalate":
                 return CliAuthorityDecision(
@@ -71,6 +78,7 @@ def evaluate_cli_authority(
                     reason=f"Binary '{binary}' matches must_escalate rule: {cmd.id}",
                     rule_id=cmd.id,
                     escalation_target=cmd.escalation_target,
+                    command_index=index,
                 )
             else:  # can_execute
                 # Authority allows — check invariants before returning
@@ -81,6 +89,7 @@ def evaluate_cli_authority(
                     decision="allow",
                     reason=f"Binary '{binary}' matches can_execute rule: {cmd.id}",
                     rule_id=cmd.id,
+                    command_index=index,
                 )
 
     # No rule matched: apply mode

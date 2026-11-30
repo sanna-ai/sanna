@@ -33,7 +33,7 @@ from sanna.constitution import (
     save_constitution,
     load_constitution,
     approve_constitution,
-    compute_content_hash,
+    compute_approval_revision_hash,
     parse_constitution,
 )
 from sanna.constitution_diff import diff_constitutions
@@ -163,8 +163,9 @@ def run_demo() -> dict:
         header(3, "APPROVE CONSTITUTION (VP Risk)")
 
         record = approve_constitution(
-            const_v1_path, approver_priv, "bob@acme.com", "VP Risk", "1.0"
-        , verify_author_sig=False)
+            const_v1_path, approver_priv, "bob@acme.com", "VP Risk", "1.0",
+            author_public_key_path=str(author_pub),
+        )
         approved_const = load_constitution(str(const_v1_path))
 
         print(f"  Approver: {record.approver_id}")
@@ -270,7 +271,7 @@ def run_demo() -> dict:
         # Load directly via parse_constitution to bypass hash check
         tampered_data = yaml.safe_load(tampered_path.read_text())
         tampered_const = parse_constitution(tampered_data)
-        computed = compute_content_hash(tampered_const)
+        computed = compute_approval_revision_hash(tampered_const)
         if original_hash:
             hash_match = original_hash == computed
             print(f"  Original content hash: {original_hash[:16]}...")
@@ -344,8 +345,9 @@ def run_demo() -> dict:
 
         # Approve v2
         record_v2 = approve_constitution(
-            const_v2_path, approver_priv, "bob@acme.com", "VP Risk", "2.0"
-        , verify_author_sig=False)
+            const_v2_path, approver_priv, "bob@acme.com", "VP Risk", "2.0",
+            author_public_key_path=str(author_pub),
+        )
         print()
         print(f"  Version 2 approved: {record_v2.constitution_version}")
         if record_v2.previous_version_hash:

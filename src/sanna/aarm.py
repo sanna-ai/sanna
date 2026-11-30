@@ -13,8 +13,8 @@ import json
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 
-from .verify import verify_fingerprint
-from .crypto import verify_receipt_signature
+from .verify import verify_fingerprint, select_receipt_profile
+from .crypto import _verify_receipt_with_key, load_public_key
 
 # Decision-enum mapping table (code primitive per SAN-356 G2).
 # Sanna receipts use the LEFT keys; AARM names are RIGHT values.
@@ -43,6 +43,9 @@ class CheckResult:
     status: str       # "PASS" | "FAIL" | "PARTIAL" | "N/A"
     message: str
     evidence: list[dict] = field(default_factory=list)
+    # Optional machine-readable detail (R5: signature/unsigned counts).
+    # Omitted from to_dict() output when None.
+    detail: dict | None = None
 
 
 @dataclass
@@ -59,7 +62,10 @@ class AarmReport:
             "aggregate_status": self.aggregate_status,
             "receipt_count": self.receipt_count,
             "generated_at": self.generated_at,
-            "checks": [asdict(c) for c in self.checks],
+            "checks": [
+                {k: v for k, v in asdict(c).items() if not (k == "detail" and v is None)}
+                for c in self.checks
+            ],
         }
 
 
@@ -249,46 +255,122 @@ def check_r4_decisions(receipts: list[dict]) -> CheckResult:
     )
 
 
+def _has_receipt_signature(receipt: dict) -> bool:
+    """True when the receipt carries a signature in the shape the signer writes
+    (``receipt_signature.signature``, a non-empty string)."""
+    sig_block = receipt.get("receipt_signature")
+    return (
+        isinstance(sig_block, dict)
+        and isinstance(sig_block.get("signature"), str)
+        and bool(sig_block.get("signature"))
+    )
+
+
+def _r5_signature_summary(counts: dict) -> str:
+    """Human summary of R5 signature counts; never claims more than was authenticated."""
+    parts = []
+    if counts["key_provided"]:
+        parts.append(
+            f"{counts['signature_authenticated']} signature(s) authenticated "
+            "against the provided public key"
+        )
+    if counts["signature_failed"]:
+        parts.append(f"{counts['signature_failed']} signature(s) failed verification")
+    if counts["signature_unverified"]:
+        parts.append(
+            f"{counts['signature_unverified']} signed receipt(s) not authenticated "
+            "(no public key provided)"
+        )
+    if counts["unsigned"]:
+        parts.append(f"{counts['unsigned']} unsigned receipt(s)")
+    return "; ".join(parts)
+
+
 def check_r5_tamper_evident(receipts: list[dict], public_key_path: str | None = None) -> CheckResult:
     """R5: every receipt's fingerprint validates; signature validates when public_key_path provided.
 
     Redacted-receipt acceptance: content_mode=redacted receipts pass when fingerprint is valid;
     visible-content presence is NOT required (cryptographic integrity is the conformance test).
+
+    Signatures are checked for signed receipts when a key is supplied (unchanged
+    scope). The fingerprint and signature of a receipt are judged under the one
+    canonicalization profile selected for it, as in ``verify_receipt``. Counts of
+    authenticated, failed, unauthenticated (no key) and unsigned receipts are
+    reported separately in the message and in ``detail``.
     """
+    public_key = None
+    if public_key_path is not None:
+        try:
+            public_key = load_public_key(public_key_path)
+        except (OSError, ValueError, TypeError) as e:
+            # No signature can be checked; never report valid signatures.
+            issue = f"Signature verification key could not be loaded: {e}"
+            return CheckResult(
+                requirement="R5",
+                name="Tamper-Evident Receipts",
+                status="FAIL",
+                message=issue,
+                evidence=[{"receipt_fingerprint": None, "issue": issue}],
+            )
+
+    counts = {
+        "key_provided": public_key is not None,
+        "fingerprint_failed": 0,
+        "signature_authenticated": 0,
+        "signature_failed": 0,
+        "signature_unverified": 0,
+        "unsigned": 0,
+    }
     failing = []
     for r in receipts:
-        fp_ok, computed, expected = verify_fingerprint(r)
+        signed = _has_receipt_signature(r)
+        profile = select_receipt_profile(r, public_key if signed else None)
+        fp_ok, computed, expected = verify_fingerprint(r, profile=profile)
         if not fp_ok:
+            counts["fingerprint_failed"] += 1
             failing.append({
                 "receipt_fingerprint": r.get("receipt_fingerprint"),
                 "issue": f"fingerprint mismatch (computed {computed[:16]}, expected {expected[:16]})",
             })
             continue
-        if public_key_path is not None:
-            sig_block = r.get("receipt_signature") or {}
-            if sig_block.get("value"):
-                if not verify_receipt_signature(r, public_key_path):
-                    failing.append({
-                        "receipt_fingerprint": r.get("receipt_fingerprint"),
-                        "issue": "signature verification failed",
-                    })
+        if not signed:
+            counts["unsigned"] += 1
+        elif public_key is None:
+            counts["signature_unverified"] += 1
+        elif _verify_receipt_with_key(r, public_key, profile):
+            counts["signature_authenticated"] += 1
+        else:
+            counts["signature_failed"] += 1
+            failing.append({
+                "receipt_fingerprint": r.get("receipt_fingerprint"),
+                "issue": "signature verification failed",
+            })
 
+    summary = _r5_signature_summary(counts)
     if failing:
         return CheckResult(
             requirement="R5",
             name="Tamper-Evident Receipts",
             status="FAIL",
-            message=f"{len(failing)} receipt(s) failed cryptographic integrity check",
+            message=(
+                f"{len(failing)} receipt(s) failed cryptographic integrity check"
+                + (f" ({summary})" if summary else "")
+            ),
             evidence=failing,
+            detail=counts,
         )
+    if public_key is not None and receipts and counts["signature_authenticated"] == len(receipts):
+        message = f"All {len(receipts)} receipt(s) have valid fingerprints and signatures"
+    else:
+        message = f"All {len(receipts)} receipt(s) have valid fingerprints"
+        if summary:
+            message += f"; {summary}"
     return CheckResult(
         requirement="R5",
         name="Tamper-Evident Receipts",
         status="PASS",
-        message=(
-            f"All {len(receipts)} receipt(s) have valid fingerprints"
-            + (" and signatures" if public_key_path is not None else "")
-        ),
+        message=message,
+        detail=counts,
     )
 
 

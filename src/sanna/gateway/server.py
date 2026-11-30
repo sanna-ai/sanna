@@ -31,6 +31,7 @@ import logging
 import asyncio as _asyncio
 from sanna.utils.safe_json import safe_json_load
 import os
+import re
 import stat
 import sys
 
@@ -70,6 +71,9 @@ _META_TOOL_NAMES = frozenset({_META_TOOL_APPROVE, _META_TOOL_DENY})
 # Default escalation timeout (seconds)
 _DEFAULT_ESCALATION_TIMEOUT = 300  # 5 minutes
 
+# parent_receipts element format (spec 2.12 / receipt schema): 64-hex SHA-256
+_FULL_FINGERPRINT_RE = re.compile(r"[a-f0-9]{64}")
+
 # Circuit breaker threshold — consecutive connection failures before
 # marking the downstream as unhealthy
 _CIRCUIT_BREAKER_THRESHOLD = 3
@@ -80,6 +84,137 @@ _DEFAULT_CIRCUIT_BREAKER_COOLDOWN = 60.0
 
 # Valid redaction modes
 _VALID_REDACTION_MODES = frozenset({"hash_only", "pattern_redact"})
+
+# Protocol enum for authority_decisions[].boundary_type (receipt schema).
+_AUTHORITY_BOUNDARY_TYPES = frozenset({
+    "cannot_execute", "must_escalate", "can_execute", "uncategorized",
+})
+
+# authority_decisions keys that may carry a copy of the call arguments
+# (spec Section 2.7 MODIFY recording, legacy ``params``).
+_ARG_BEARING_DECISION_KEYS = (
+    "params", "tool_input_original", "tool_input_transformed",
+)
+
+
+def _protect_text(value: str, content_mode: str | None) -> str:
+    """Protected string form of call content for a string-typed slot.
+
+    ``hashes_only`` uses the canonical lowercase SHA-256 hex (``hash_text``),
+    matching Section 2.14 / 2.22.5; every other protected state uses the
+    Section 2.14 literal ``"<redacted>"``.
+    """
+    if content_mode == "hashes_only":
+        from sanna.hashing import hash_text
+        return hash_text(value)
+    return "<redacted>"
+
+
+def _protect_decision_arguments(authority_decisions: list) -> list:
+    """Return a copy of *authority_decisions* with argument copies marked.
+
+    Any arg-bearing value is replaced by a spec section 2.11.1 marker over its
+    ``json.dumps(sort_keys=True)`` form (the section 2.11.4 serialization), so
+    an auditor holding the original can still confirm it.
+    """
+    protected: list = []
+    for entry in authority_decisions:
+        if isinstance(entry, dict) and any(
+            entry.get(k) is not None for k in _ARG_BEARING_DECISION_KEYS
+        ):
+            entry = dict(entry)
+            for key in _ARG_BEARING_DECISION_KEYS:
+                if entry.get(key) is not None:
+                    entry[key] = _make_redaction_marker(
+                        json.dumps(entry[key], sort_keys=True, default=str),
+                    )
+        protected.append(entry)
+    return protected
+
+
+def _protect_check_evidence(receipt: dict, content_mode: str | None) -> bool:
+    """Protect ``checks[].evidence`` (schema: snippets from context/output)
+    and free-text ``details`` written by custom evaluators.
+
+    Built-in check details are fixed strings and ``NOT_CHECKED`` details are
+    the constitution rule, so both stay. A custom evaluator's details (or the
+    exception text recorded when it raised) may quote the call content: the
+    middleware's ``Evaluator error (<policy>)`` label is kept and only the
+    free text after it is protected. ``passed`` / ``status`` / ``severity``
+    are untouched.
+
+    Returns ``True`` when any evidence changed, so the caller recomputes the
+    fingerprint (evidence participates via ``checks_hash``; details do not).
+    """
+    changed = False
+    for check in receipt.get("checks") or []:
+        if not isinstance(check, dict):
+            continue
+        evidence = check.get("evidence")
+        if isinstance(evidence, str) and evidence:
+            check["evidence"] = _protect_text(evidence, content_mode)
+            changed = True
+        details = check.get("details")
+        if (
+            isinstance(details, str)
+            and details
+            and check.get("replayable") is False
+            and check.get("status") != "NOT_CHECKED"
+        ):
+            label, sep, text = details.partition(": ")
+            if sep and label in _EVALUATOR_ERROR_LABELS:
+                check["details"] = (
+                    f"{label}: {_protect_text(text, content_mode)}"
+                )
+            else:
+                check["details"] = _protect_text(details, content_mode)
+    return changed
+
+
+# Labels written by sanna.middleware when a custom evaluator raises.
+_EVALUATOR_ERROR_LABELS = frozenset({
+    "Evaluator error (fail_closed)", "Evaluator error (fail_open)",
+})
+
+# Reasoning check ``details`` keys that carry codes, not call content.
+_REASONING_CODE_DETAIL_KEYS = frozenset({
+    "error", "exception_type", "judge_method",
+})
+
+
+def _protect_reasoning_details(evaluation: dict, content_mode: str | None) -> None:
+    """Protect free-text reasoning check details in place (e.g. an LLM
+    judge's ``raw_response`` / ``error_detail`` / exception ``details``,
+    which can echo the justification or arguments). Code keys and numeric
+    values (scores, thresholds, status codes, timeouts) are kept.
+    """
+    for check in evaluation.get("checks") or []:
+        details = check.get("details") if isinstance(check, dict) else None
+        if not isinstance(details, dict):
+            continue
+        for key, value in list(details.items()):
+            if key in _REASONING_CODE_DETAIL_KEYS:
+                continue
+            if isinstance(value, str):
+                if value:
+                    details[key] = _protect_text(value, content_mode)
+            elif not isinstance(value, (bool, int, float)) and value is not None:
+                details[key] = _protect_text(
+                    json.dumps(value, sort_keys=True, default=str),
+                    content_mode,
+                )
+
+
+class _PersistOutcome(enum.Enum):
+    """Result of :meth:`SannaGateway._persist_receipt`.
+
+    ``SINK_NOT_STORED`` follows the ReceiptSink contract: a sink under a
+    nonfatal failure policy (LOG_AND_CONTINUE / BUFFER_AND_RETRY) reports a
+    failed ``SinkResult``; under RAISE it raises, which is ``FAILED``.
+    """
+    STORED = "stored"            # stored, or no persistence configured
+    SINK_NOT_STORED = "sink_not_stored"
+    FAILED = "failed"
 
 
 
@@ -168,6 +303,7 @@ class PendingEscalation:
     server_name: str
     reason: str
     created_at: str  # ISO 8601
+    # Lookup/extension ID (UUID) of the escalation receipt.
     escalation_receipt_id: str = ""
     token_hash: str = ""  # SHA-256 of the HMAC approval token
     status: str = "pending"  # pending | approved | failed
@@ -175,6 +311,12 @@ class PendingEscalation:
     override_detail: str = ""
     issued_at: int = 0  # epoch seconds (int, not float) for HMAC re-derivation
     args_digest: str = ""  # SHA-256 hex of canonical arguments for HMAC re-derivation
+    # full_fingerprint of the escalation receipt.  This — not the
+    # escalation_receipt_id UUID — is the parent_receipts link for the final
+    # resolution receipt (spec Section 2.12).  Empty for entries persisted by
+    # older SDK versions.  Appended last to keep positional construction
+    # compatible.
+    escalation_receipt_fingerprint: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a JSON-safe dict for disk persistence."""
@@ -187,6 +329,9 @@ class PendingEscalation:
             "reason": self.reason,
             "created_at": self.created_at,
             "escalation_receipt_id": self.escalation_receipt_id,
+            "escalation_receipt_fingerprint": (
+                self.escalation_receipt_fingerprint
+            ),
             "token_hash": self.token_hash,
             "status": self.status,
             "override_reason": self.override_reason,
@@ -207,6 +352,9 @@ class PendingEscalation:
             reason=data.get("reason", ""),
             created_at=data["created_at"],
             escalation_receipt_id=data.get("escalation_receipt_id", ""),
+            escalation_receipt_fingerprint=data.get(
+                "escalation_receipt_fingerprint", "",
+            ),
             token_hash=data.get("token_hash", ""),
             status=data.get("status", "pending"),
             override_reason=data.get("override_reason", ""),
@@ -413,6 +561,16 @@ class EscalationStore:
         if not isinstance(args_digest, str):
             logger.warning(
                 "Skipping escalation %s: 'args_digest' is not a string",
+                eid,
+            )
+            return False
+
+        # escalation_receipt_fingerprint must be a string when present
+        # (absent in records persisted by older SDK versions — still valid).
+        if not isinstance(data.get("escalation_receipt_fingerprint", ""), str):
+            logger.warning(
+                "Skipping escalation %s: 'escalation_receipt_fingerprint' "
+                "is not a string",
                 eid,
             )
             return False
@@ -736,6 +894,202 @@ class EscalationStore:
                 entry.status = status
                 await self._save_to_disk_async()
             return entry
+
+    async def record_escalation_receipt_async(
+        self,
+        escalation_id: str,
+        receipt_id: str,
+        full_fingerprint: str,
+        token_hash: str | None = None,
+    ) -> PendingEscalation | None:
+        """Bind the issued escalation receipt to its pending entry and persist.
+
+        Call only after the escalation receipt itself has been stored, so
+        a persisted link never points at a parent that was not written.
+        ``receipt_id`` is kept as the lookup/extension ID;
+        ``full_fingerprint`` is the parent_receipts link used by the final
+        resolution receipt, so it must survive a gateway restart.
+        Returns ``None`` if the entry no longer exists; persistence
+        errors propagate to the caller.
+        """
+        async with self._lock:
+            entry = self._pending.get(escalation_id)
+            if entry is not None:
+                entry.escalation_receipt_id = receipt_id
+                entry.escalation_receipt_fingerprint = full_fingerprint
+                if token_hash is not None:
+                    entry.token_hash = token_hash
+                await self._save_to_disk_async()
+            return entry
+
+    #: Outcome returned by :meth:`claim_async` when the caller now owns
+    #: the escalation and may resolve/dispatch it.
+    CLAIMED = "claimed"
+
+    async def claim_async(
+        self,
+        escalation_id: str,
+        *,
+        override_reason: str = "",
+        override_detail: str = "",
+    ) -> tuple[str, PendingEscalation | None]:
+        """Atomically claim a pending escalation for approval.
+
+        Under the store lock, re-reads the entry and transitions it
+        ``pending`` -> ``approved`` (the persisted "claimed / executing"
+        status) together with the approver's override reason/detail, then
+        persists the transition before returning.  Only one caller can
+        ever receive :attr:`CLAIMED` for a given escalation; every other
+        caller receives the refusal outcome and must not dispatch or
+        resolve it.
+
+        Returns ``(outcome, entry)`` where *outcome* is :attr:`CLAIMED`,
+        ``"not_found"``, ``"expired"``, or the entry's current non-pending
+        status (``"approved"`` / ``"failed"``).
+
+        If persisting the claim fails, the in-memory entry is restored to
+        its prior (pending) state and the exception propagates, so a claim
+        is never granted without being recorded.
+        """
+        async with self._lock:
+            entry = self._pending.get(escalation_id)
+            if entry is None:
+                return "not_found", None
+            if self.is_expired(entry):
+                return "expired", entry
+            if entry.status != "pending":
+                return entry.status, entry
+            prior = (entry.status, entry.override_reason, entry.override_detail)
+            entry.status = "approved"
+            entry.override_reason = override_reason
+            entry.override_detail = override_detail
+
+            def _rollback() -> None:
+                (
+                    entry.status, entry.override_reason, entry.override_detail,
+                ) = prior
+
+            await self._persist_or_rollback(_rollback)
+            return self.CLAIMED, entry
+
+    async def release_claim_async(
+        self, escalation_id: str,
+    ) -> PendingEscalation | None:
+        """Return a claimed (``approved``) escalation to ``pending``.
+
+        Only for claims whose action was never dispatched (e.g. blocked by
+        the circuit breaker), so the approval may be retried.  No-op for
+        entries that are missing or not in ``approved`` status.  If the
+        release cannot be persisted, the entry stays ``approved`` (the
+        conservative, non-retryable state) and the exception propagates.
+        """
+        async with self._lock:
+            entry = self._pending.get(escalation_id)
+            if entry is None or entry.status != "approved":
+                return entry
+            entry.status = "pending"
+
+            def _rollback() -> None:
+                entry.status = "approved"
+
+            await self._persist_or_rollback(_rollback)
+            return entry
+
+    #: Outcome returned by :meth:`deny_async` when the caller's denial is
+    #: the escalation's final resolution.
+    DENIED = "denied"
+
+    async def deny_async(
+        self, escalation_id: str,
+    ) -> tuple[str, PendingEscalation | None]:
+        """Atomically resolve a ``pending`` escalation as denied.
+
+        The denial counterpart of :meth:`claim_async`, under the same lock
+        and status contract: the entry is re-read under the store lock and
+        removed only if it is still ``pending``, and the removal is
+        persisted before returning.  A claimed (``approved``) entry belongs
+        to the in-flight approval and is never retired here, so a denial
+        can never race an approved dispatch into two final outcomes.
+
+        Returns ``(outcome, entry)`` where *outcome* is :attr:`DENIED`
+        (the caller owns the final resolution and must emit its receipt),
+        ``"not_found"``, ``"expired"`` (an expired, non-executing entry
+        was discarded; it is not a denial), or the entry's current
+        non-pending status (``"approved"`` / ``"failed"``), which the
+        caller must refuse without emitting a resolution.
+
+        If persisting the removal fails, the entry is restored and the
+        exception propagates, so a denial is never granted without being
+        recorded.
+        """
+        async with self._lock:
+            entry = self._pending.get(escalation_id)
+            if entry is None:
+                return "not_found", None
+            if entry.status == "approved":
+                return entry.status, entry
+            expired = self.is_expired(entry)
+            if not expired and entry.status != "pending":
+                return entry.status, entry
+            del self._pending[escalation_id]
+            await self._persist_or_rollback(
+                lambda: self._pending.__setitem__(escalation_id, entry),
+            )
+            return ("expired" if expired else self.DENIED), entry
+
+    async def remove_expired_async(self, escalation_id: str) -> bool:
+        """Discard *escalation_id* if it is expired and not claimed.
+
+        Conditional under the store lock: a claimed (``approved``) entry
+        is owned by an in-flight approval and is left for that approval
+        (or the background purge) to retire.  Returns True if removed.
+        """
+        async with self._lock:
+            entry = self._pending.get(escalation_id)
+            if (
+                entry is None
+                or entry.status == "approved"
+                or not self.is_expired(entry)
+            ):
+                return False
+            del self._pending[escalation_id]
+            await self._persist_or_rollback(
+                lambda: self._pending.__setitem__(escalation_id, entry),
+            )
+            return True
+
+    async def _persist_or_rollback(self, rollback: Any) -> None:
+        """Persist a lifecycle transition just applied in memory.
+
+        Must be called with ``self._lock`` held, immediately after the
+        in-memory mutation.  If the write fails, *rollback* undoes the
+        mutation and the write error propagates.
+
+        Cancellation boundary: the executor write cannot be interrupted
+        once started, so a cancelled caller still waits (shielded) for the
+        write to finish before the lock is released.  That keeps a second
+        lock holder from racing a half-finished write, and makes the
+        rollback decision match what actually reached disk: a landed write
+        keeps the transition, a failed one is rolled back.  The
+        cancellation is re-raised afterwards in both cases.
+        """
+        if not self._persist_path:
+            return
+        write = _asyncio.ensure_future(self._save_to_disk_async())
+        cancelled = False
+        while not write.done():
+            try:
+                await _asyncio.shield(write)
+            except _asyncio.CancelledError:
+                if not write.cancelled():
+                    cancelled = True  # caller cancelled; finish the write
+            except Exception:  # Broad catch: inspected below
+                pass
+        if write.cancelled() or write.exception() is not None:
+            rollback()
+        if cancelled:
+            raise _asyncio.CancelledError()
+        write.result()  # re-raise a write failure
 
     def __len__(self) -> int:
         return len(self._pending)
@@ -1779,13 +2133,7 @@ class SannaGateway:
         per v1.5 Section 2.20.2). Filtering precedes schema mutation so that
         suppressed tools never reach the justification-injection step.
         """
-        from sanna.enforcement.authority import evaluate_authority
-
-        escalation_visibility = "visible"
-        if self._constitution and self._constitution.authority_boundaries:
-            escalation_visibility = (
-                self._constitution.authority_boundaries.escalation_visibility
-            )
+        escalation_visibility = self._escalation_visibility()
 
         self._suppressed_tool_names = set()  # SAN-206: reset each rebuild
         tools: list[types.Tool] = []
@@ -1797,30 +2145,11 @@ class SannaGateway:
                 prefixed = f"{ds_state.spec.name}_{original_name}"
 
                 # SAN-202: authority filtering (anti-enumeration)
-                if self._constitution is not None:
-                    policy_override = self._resolve_policy(original_name, ds_state)
-                    if policy_override == "cannot_execute":
-                        self._suppressed_tool_names.add(prefixed)  # SAN-206
-                        continue
-                    if (
-                        policy_override == "must_escalate"
-                        and escalation_visibility == "suppressed"
-                    ):
-                        self._suppressed_tool_names.add(prefixed)  # SAN-206
-                        continue
-                    if policy_override is None:
-                        decision = evaluate_authority(
-                            original_name, {}, self._constitution,
-                        )
-                        if decision.decision == "halt":
-                            self._suppressed_tool_names.add(prefixed)  # SAN-206
-                            continue
-                        if (
-                            decision.decision == "escalate"
-                            and escalation_visibility == "suppressed"
-                        ):
-                            self._suppressed_tool_names.add(prefixed)  # SAN-206
-                            continue
+                if self._is_suppressed_tool(
+                    original_name, ds_state, escalation_visibility,
+                ):
+                    self._suppressed_tool_names.add(prefixed)  # SAN-206
+                    continue
 
                 # Block G: mutate schema to add _justification if required
                 effective_dict = tool_dict
@@ -1843,6 +2172,38 @@ class SannaGateway:
         # Block E: add gateway meta-tools (not prefixed)
         tools.extend(_build_meta_tools())
         return tools
+
+    def _escalation_visibility(self) -> str:
+        if self._constitution and self._constitution.authority_boundaries:
+            return self._constitution.authority_boundaries.escalation_visibility
+        return "visible"
+
+    def _is_suppressed_tool(
+        self,
+        original_name: str,
+        ds_state: _DownstreamState,
+        escalation_visibility: str,
+    ) -> bool:
+        """SAN-202 anti-enumeration predicate: is this tool withheld from
+        tools/list? Always ``False`` without a constitution (passthrough)."""
+        if self._constitution is None:
+            return False
+        policy_override = self._resolve_policy(original_name, ds_state)
+        if policy_override == "cannot_execute":
+            return True
+        if policy_override == "must_escalate":
+            return escalation_visibility == "suppressed"
+        if policy_override is not None:
+            return False
+        from sanna.enforcement.authority import evaluate_authority
+
+        decision = evaluate_authority(original_name, {}, self._constitution)
+        if decision.decision == "halt":
+            return True
+        return (
+            decision.decision == "escalate"
+            and escalation_visibility == "suppressed"
+        )
 
     # -- downstream lookup ---------------------------------------------------
 
@@ -1891,6 +2252,59 @@ class SannaGateway:
 
         # 3. No override — fall through to constitution evaluation
         return None
+
+    def _resolve_authority_decision(
+        self,
+        original_name: str,
+        arguments: dict[str, Any],
+        ds_state: _DownstreamState | None,
+    ) -> Any:
+        """Return the pre-reasoning authority decision for a tool call.
+
+        Operator policy (per-tool override or restrictive default_policy)
+        wins when present; otherwise the loaded constitution's authority
+        boundaries are evaluated.  ``ds_state`` may be ``None`` when the
+        downstream is no longer configured, in which case only the
+        constitution is consulted.
+        """
+        from sanna.enforcement import evaluate_authority, AuthorityDecision
+
+        policy_override = (
+            self._resolve_policy(original_name, ds_state)
+            if ds_state is not None else None
+        )
+        if policy_override is not None:
+            if policy_override == "cannot_execute":
+                return AuthorityDecision(
+                    decision="halt",
+                    reason=f"Policy override: {original_name} is cannot_execute",
+                    boundary_type="cannot_execute",
+                )
+            if policy_override == "must_escalate":
+                return AuthorityDecision(
+                    decision="escalate",
+                    reason=(
+                        f"Policy override: {original_name} "
+                        f"requires escalation"
+                    ),
+                    boundary_type="must_escalate",
+                )
+            return AuthorityDecision(
+                decision="allow",
+                reason=f"Policy override: {original_name} is can_execute",
+                boundary_type="can_execute",
+            )
+        return evaluate_authority(
+            original_name, arguments, self._constitution,
+        )
+
+    @staticmethod
+    def _is_terminal_denial(decision: Any) -> bool:
+        """True when *decision* is a terminal cannot_execute halt."""
+        return (
+            decision.decision == "halt"
+            and decision.boundary_type == "cannot_execute"
+        )
 
     # -- crash recovery & circuit breaker (Block F) --------------------------
 
@@ -2005,9 +2419,16 @@ class SannaGateway:
 
         # Remove old entries for this downstream
         old_tools = list(ds_state.tool_map.keys())
+        # Once a tool list has been delivered, keep this downstream's
+        # suppressed names in step with its refreshed catalog so routing
+        # never forwards a tool that tools/list withholds.
+        refresh_suppressed = self._manifest_emitted
+        escalation_visibility = self._escalation_visibility()
         for prefixed in old_tools:
             self._tool_map.pop(prefixed, None)
             self._tool_to_downstream.pop(prefixed, None)
+            if refresh_suppressed:
+                self._suppressed_tool_names.discard(prefixed)
         ds_state.tool_map.clear()
 
         # Re-add tools from current downstream
@@ -2016,6 +2437,10 @@ class SannaGateway:
             ds_state.tool_map[prefixed] = tool["name"]
             self._tool_map[prefixed] = tool["name"]
             self._tool_to_downstream[prefixed] = name
+            if refresh_suppressed and self._is_suppressed_tool(
+                tool["name"], ds_state, escalation_visibility,
+            ):
+                self._suppressed_tool_names.add(prefixed)
 
     def _make_unhealthy_result(
         self, prefixed_name: str, ds_state: _DownstreamState,
@@ -2075,7 +2500,30 @@ class SannaGateway:
         self._sink = sink
 
     def configure_content_mode(self, mode: str, source: str = "local_config") -> None:
-        """Set content mode for receipt metadata attestation."""
+        """Set the receipt content mode (spec Section 2.14).
+
+        Not calling this keeps the default (no ``content_mode``
+        declaration). An explicit *mode* must be ``"full"``,
+        ``"redacted"`` or ``"hashes_only"`` and *source* a schema
+        ``content_mode_source`` value; anything else raises ``ValueError``
+        and leaves the gateway unchanged, so an unrecognized mode can never
+        fall back to persisting raw content.
+        """
+        from sanna.gateway.config import (
+            VALID_CONTENT_MODE_SOURCES,
+            VALID_CONTENT_MODES,
+        )
+
+        if not isinstance(mode, str) or mode not in VALID_CONTENT_MODES:
+            raise ValueError(
+                f"Invalid content_mode {mode!r}; expected one of "
+                f"{', '.join(VALID_CONTENT_MODES)}"
+            )
+        if not isinstance(source, str) or source not in VALID_CONTENT_MODE_SOURCES:
+            raise ValueError(
+                f"Invalid content_mode_source {source!r}; expected one of "
+                f"{', '.join(VALID_CONTENT_MODE_SOURCES)}"
+            )
         self._content_mode = mode
         self._content_mode_source = source
 
@@ -2085,8 +2533,14 @@ class SannaGateway:
 
     # -- receipt persistence (Block F) ---------------------------------------
 
-    def _persist_receipt(self, receipt: dict) -> None:
+    def _persist_receipt(self, receipt: dict) -> _PersistOutcome:
         """Write receipt JSON to the receipt store directory or sink.
+
+        Returns ``STORED`` when stored (or when no persistence is
+        configured), ``SINK_NOT_STORED`` when the sink returned a failed
+        ``SinkResult`` (its nonfatal failure policy), and ``FAILED`` when the
+        sink raised or the receipt store write failed.  Failures are
+        logged, not raised.
 
         v1.0.0: If a ReceiptSink is configured, uses the sink instead
         of direct filesystem writes. Falls back to filesystem for
@@ -2110,14 +2564,21 @@ class SannaGateway:
         # v1.0.0: Use ReceiptSink if configured
         if getattr(self, "_sink", None) is not None:
             try:
-                self._sink.store(receipt)
-                logger.debug("Receipt persisted via sink")
+                result = self._sink.store(receipt)
             except Exception as e:  # Broad catch: sink persistence must not block receipt generation
                 logger.error("Sink persistence failed: %s", e)
-            return
+                return _PersistOutcome.FAILED
+            if getattr(result, "ok", True) is False:
+                logger.error(
+                    "Sink persistence failed: %s",
+                    getattr(result, "errors", ()),
+                )
+                return _PersistOutcome.SINK_NOT_STORED
+            logger.debug("Receipt persisted via sink")
+            return _PersistOutcome.STORED
 
         if not self._receipt_store_path:
-            return
+            return _PersistOutcome.STORED
 
         from sanna.utils.safe_io import atomic_write_sync, ensure_secure_dir
 
@@ -2133,7 +2594,10 @@ class SannaGateway:
         # Since SEC-1, redaction markers are applied BEFORE signing in
         # _generate_receipt(), so the receipt already contains markers and
         # its hashes/fingerprint/signature are consistent with them.
-        if self._redaction_config.enabled:
+        # content_mode='redacted' applies markers without a redaction config;
+        # such receipts declare redacted_fields and get the same suffix
+        # (spec section 2.11.5).
+        if self._redaction_config.enabled or receipt.get("redacted_fields"):
             redacted_filename = f"{safe_ts}_{receipt_id}.redacted.json"
             redacted_path = store_dir / redacted_filename
             try:
@@ -2151,6 +2615,7 @@ class SannaGateway:
                     "Failed to persist redacted receipt %s: %s",
                     redacted_filename, e,
                 )
+                return _PersistOutcome.FAILED
         else:
             # No redaction — persist the original signed receipt
             filename = f"{safe_ts}_{receipt_id}.json"
@@ -2164,11 +2629,18 @@ class SannaGateway:
                 logger.info("Receipt persisted: %s", filename)
             except OSError as e:
                 logger.error("Failed to persist receipt %s: %s", filename, e)
+                return _PersistOutcome.FAILED
+        return _PersistOutcome.STORED
 
-    async def _persist_receipt_async(self, receipt: dict) -> None:
-        """Offload receipt persistence to thread pool to avoid blocking."""
+    async def _persist_receipt_async(self, receipt: dict) -> _PersistOutcome:
+        """Offload receipt persistence to thread pool to avoid blocking.
+
+        Returns the :meth:`_persist_receipt` outcome.
+        """
         loop = _asyncio.get_running_loop()
-        await loop.run_in_executor(None, self._persist_receipt, receipt)
+        return await loop.run_in_executor(
+            None, self._persist_receipt, receipt,
+        )
 
     async def _emit_session_manifest(
         self, tool_list: list[types.Tool],
@@ -2283,6 +2755,10 @@ class SannaGateway:
 
         parent_receipts chains to the active session_manifest's full_fingerprint
         so verifiers can reconstruct the anti-enumeration signal.
+
+        The query and attempted_tool use the same Section 2.22.5 name
+        treatment. Privacy modes omit arguments. Full recording preserves
+        the existing argument context unless argument redaction is enabled.
         """
         from sanna.middleware import (
             generate_constitution_receipt,
@@ -2292,12 +2768,6 @@ class SannaGateway:
         from sanna.receipt import HaltEvent
 
         correlation_id = f"anomaly-{uuid.uuid4().hex[:12]}"
-        trace_data = build_trace_data(
-            correlation_id=correlation_id,
-            query=f"tools/call name={attempted_tool}",
-            context=str(arguments),
-            output="",
-        )
 
         enforcement_obj = HaltEvent(
             halted=True,
@@ -2307,7 +2777,20 @@ class SannaGateway:
             timestamp=datetime.now(timezone.utc).isoformat(),
         )
 
+        protected_tool = attempted_tool
         try:
+            protected_tool = redact_attempted_field(
+                attempted_tool, self._content_mode,
+            )
+            protect_arguments = self._content_mode in ("redacted", "hashes_only") or (
+                self._redaction_config.enabled and "arguments" in self._redaction_config.fields
+            )
+            trace_data = build_trace_data(
+                correlation_id=correlation_id,
+                query=f"tools/call name={protected_tool}",
+                context="" if protect_arguments else str(arguments),
+                output="",
+            )
             receipt = generate_constitution_receipt(
                 trace_data,
                 check_configs=[],
@@ -2319,7 +2802,7 @@ class SannaGateway:
                 ),
                 extensions={
                     "com.sanna.anomaly": {
-                        "attempted_tool": redact_attempted_field(attempted_tool, self._content_mode),
+                        "attempted_tool": protected_tool,
                         "suppression_basis": "session_manifest",
                     },
                 },
@@ -2343,7 +2826,7 @@ class SannaGateway:
             await self._persist_receipt_async(receipt)
             logger.info(
                 "invocation_anomaly receipt emitted (tool=%s, parent_fingerprint=%s)",
-                attempted_tool,
+                protected_tool,
                 self._manifest_full_fingerprint[:16] if self._manifest_full_fingerprint else "none",
             )
         except Exception as exc:
@@ -2370,17 +2853,20 @@ class SannaGateway:
         if name == _META_TOOL_DENY:
             return await self._handle_deny(arguments or {})
 
+        # SAN-206: a tool withheld from tools/list is not routable even though
+        # its downstream route still exists. Checked before routing, so it is
+        # never forwarded or enforced; the agent gets the same public error
+        # as an unknown name (anti-enumeration), and the attempt is recorded
+        # as an invocation_anomaly chained to the active session_manifest
+        # (spec v1.5 Sections 2.12, 2.15.1, 2.22.4). Without a constitution
+        # the set is empty and calls pass through unchanged.
+        suppressed = name in self._suppressed_tool_names
+        if suppressed and self._manifest_full_fingerprint is not None:
+            await self._emit_invocation_anomaly(name, arguments or {})
+
         # Route to correct downstream
-        lookup = self._get_ds_for_tool(name)
+        lookup = None if suppressed else self._get_ds_for_tool(name)
         if lookup is None:
-            # SAN-206: emit invocation_anomaly receipt if the tool was
-            # suppressed at session start. Distinguishes anti-enumeration
-            # signal from agent typo. Spec v1.5 Section 2.12 + 2.16.3.
-            if (
-                name in self._suppressed_tool_names
-                and self._manifest_full_fingerprint is not None
-            ):
-                await self._emit_invocation_anomaly(name, arguments or {})
             return types.CallToolResult(
                 content=[types.TextContent(
                     type="text", text=f"Unknown tool: {name}",
@@ -2414,6 +2900,40 @@ class SannaGateway:
             )
 
         # Block F: circuit breaker — per-downstream state check
+        blocked = await self._circuit_gate(name, original, arguments, ds_state)
+        if blocked is not None:
+            return blocked
+
+        # CLOSED — forward normally
+        # No constitution -> transparent passthrough (Block B behavior)
+        if self._constitution is None:
+            result = await ds_state.connection.call_tool(
+                original, arguments,
+            )
+            await self._after_downstream_call(result, ds_state)
+            return result
+
+        # -- Block C: enforcement --
+        return await self._enforced_call(
+            name, original, arguments, ds_state,
+        )
+
+    async def _circuit_gate(
+        self,
+        name: str,
+        original: str,
+        arguments: dict[str, Any],
+        ds_state: _DownstreamState,
+    ) -> types.CallToolResult | None:
+        """Apply the per-downstream circuit breaker before a dispatch.
+
+        Returns ``None`` when the circuit is (or, after a successful
+        cooldown probe, has become) CLOSED and the call may proceed.
+        Otherwise returns the unhealthy error result — after emitting the
+        ``downstream_unhealthy`` error receipt when a constitution is
+        loaded — and the caller must not dispatch.  Shared by ordinary
+        forwarding and approved-escalation forwarding.
+        """
         if ds_state.circuit_state == CircuitState.OPEN:
             # Check if cooldown has elapsed → transition to HALF_OPEN
             if ds_state.circuit_opened_at is not None:
@@ -2443,7 +2963,7 @@ class SannaGateway:
                                     probe_result,
                                 ),
                                 server_name=ds_state.spec.name,
-                                boundary_type="downstream_unhealthy",
+                                failure_class="downstream_unhealthy",
                             )
                             self._last_receipt = receipt
                             await self._persist_receipt_async(receipt)
@@ -2460,7 +2980,7 @@ class SannaGateway:
                         arguments=arguments,
                         error_text=_extract_result_text(error_result),
                         server_name=ds_state.spec.name,
-                        boundary_type="downstream_unhealthy",
+                        failure_class="downstream_unhealthy",
                     )
                     self._last_receipt = receipt
                     await self._persist_receipt_async(receipt)
@@ -2476,25 +2996,13 @@ class SannaGateway:
                     arguments=arguments,
                     error_text=_extract_result_text(error_result),
                     server_name=ds_state.spec.name,
-                    boundary_type="downstream_unhealthy",
+                    failure_class="downstream_unhealthy",
                 )
                 self._last_receipt = receipt
                 await self._persist_receipt_async(receipt)
             return error_result
 
-        # CLOSED — forward normally
-        # No constitution -> transparent passthrough (Block B behavior)
-        if self._constitution is None:
-            result = await ds_state.connection.call_tool(
-                original, arguments,
-            )
-            await self._after_downstream_call(result, ds_state)
-            return result
-
-        # -- Block C: enforcement --
-        return await self._enforced_call(
-            name, original, arguments, ds_state,
-        )
+        return None
 
     async def _enforced_call(
         self,
@@ -2505,7 +3013,7 @@ class SannaGateway:
         is_probe: bool = False,
     ) -> types.CallToolResult:
         """Run enforcement pipeline: evaluate, enforce, receipt."""
-        from sanna.enforcement import evaluate_authority, AuthorityDecision
+        from sanna.enforcement import AuthorityDecision
         from sanna.receipt import HaltEvent
         from sanna.middleware import (
             generate_constitution_receipt,
@@ -2515,33 +3023,13 @@ class SannaGateway:
         server_name = ds_state.spec.name
 
         # 1. Resolve policy for this downstream
-        policy_override = self._resolve_policy(original_name, ds_state)
-        if policy_override is not None:
-            if policy_override == "cannot_execute":
-                decision = AuthorityDecision(
-                    decision="halt",
-                    reason=f"Policy override: {original_name} is cannot_execute",
-                    boundary_type="cannot_execute",
-                )
-            elif policy_override == "must_escalate":
-                decision = AuthorityDecision(
-                    decision="escalate",
-                    reason=(
-                        f"Policy override: {original_name} "
-                        f"requires escalation"
-                    ),
-                    boundary_type="must_escalate",
-                )
-            else:
-                decision = AuthorityDecision(
-                    decision="allow",
-                    reason=f"Policy override: {original_name} is can_execute",
-                    boundary_type="can_execute",
-                )
-        else:
-            decision = evaluate_authority(
-                original_name, arguments, self._constitution,
-            )
+        decision = self._resolve_authority_decision(
+            original_name, arguments, ds_state,
+        )
+
+        # A cannot_execute halt (constitution or operator override) is
+        # terminal: reasoning may run and be recorded, but never replaces it.
+        terminal = self._is_terminal_denial(decision)
 
         # 2. Build authority_decisions record
         authority_decisions = [{
@@ -2588,7 +3076,12 @@ class SannaGateway:
                     )
 
             # Handle reasoning failure according to constitution config
-            if reasoning_evaluation and not reasoning_evaluation.passed:
+            # (never for terminal denials).
+            if (
+                reasoning_evaluation
+                and not reasoning_evaluation.passed
+                and not terminal
+            ):
                 if reasoning_config:
                     fr = reasoning_evaluation.failure_reason
 
@@ -2807,11 +3300,11 @@ class SannaGateway:
                 isError=True,
             )
 
-        # 2. Compute and emit approval token (out-of-band via stderr)
+        # 2. Compute approval token.  It is delivered (out-of-band) only
+        # after the escalation receipt and its link are persisted (step 4).
+        token: str | None = None
         if self._require_approval_token:
             token = self._compute_approval_token(entry)
-            entry.token_hash = self._hash_token(token)
-            await self._deliver_token_async(entry, token)
             instruction = (
                 "Approval token required. The user must provide "
                 "the approval token displayed in the gateway terminal."
@@ -2856,13 +3349,81 @@ class SannaGateway:
             escalation_id=entry.escalation_id,
             server_name=server_name,
             reasoning_evaluation=reasoning_evaluation,
+            # result_text embeds "parameters": arguments
+            result_echoes_arguments=True,
         )
 
-        entry.escalation_receipt_id = receipt["receipt_id"]
+        # 4. Store the parent (escalation) receipt first, then persist the
+        # link on the pending entry so the final receipt can chain to it
+        # after a restart.  A sink that reports a failed SinkResult is
+        # honoring its nonfatal failure policy (LOG_AND_CONTINUE /
+        # BUFFER_AND_RETRY): proceed, but record no parent fingerprint so
+        # the final receipt never chains to a receipt that was not stored.
+        # A raising sink, a failed receipt-store write, or a failed link
+        # discards the pending entry and withholds the token.
         self._last_receipt = receipt
-        await self._persist_receipt_async(receipt)
+        try:
+            outcome = await self._persist_receipt_async(receipt)
+        except Exception:  # Broad catch: fail closed on any storage error
+            logger.exception("Escalation receipt persistence raised")
+            outcome = _PersistOutcome.FAILED
 
-        # 4. Return structured escalation result
+        linked = None
+        if outcome is not _PersistOutcome.FAILED:
+            parent_fingerprint = receipt.get("full_fingerprint", "")
+            if outcome is _PersistOutcome.SINK_NOT_STORED:
+                logger.warning(
+                    "Escalation receipt %s for %s was not stored by the "
+                    "receipt sink; continuing per the sink's failure "
+                    "policy. Its resolution receipt will carry no "
+                    "parent_receipts.",
+                    receipt.get("receipt_id"), entry.escalation_id,
+                )
+                parent_fingerprint = ""
+            try:
+                linked = await (
+                    self._escalation_store.record_escalation_receipt_async(
+                        entry.escalation_id,
+                        receipt["receipt_id"],
+                        parent_fingerprint,
+                        token_hash=(
+                            self._hash_token(token)
+                            if token is not None else None
+                        ),
+                    )
+                )
+            except Exception:  # Broad catch: fail closed on any storage error
+                logger.exception(
+                    "Persisting escalation link for %s failed",
+                    entry.escalation_id,
+                )
+
+        if linked is None:
+            try:
+                await self._escalation_store.remove_async(entry.escalation_id)
+            except Exception:  # Broad catch: still report the failure
+                logger.exception(
+                    "Removing unlinked escalation %s failed",
+                    entry.escalation_id,
+                )
+            return types.CallToolResult(
+                content=[types.TextContent(
+                    type="text",
+                    text=json.dumps({
+                        "error": "ESCALATION_PERSIST_FAILED",
+                        "detail": (
+                            "The escalation receipt or its link could not "
+                            "be stored; the escalation was not created."
+                        ),
+                    }),
+                )],
+                isError=True,
+            )
+
+        if token is not None:
+            await self._deliver_token_async(entry, token)
+
+        # 5. Return structured escalation result
         return types.CallToolResult(
             content=[types.TextContent(
                 type="text", text=result_text,
@@ -2932,7 +3493,8 @@ class SannaGateway:
             )
 
         if self._escalation_store.is_expired(entry):
-            await self._escalation_store.remove_async(escalation_id)
+            # Conditional: never retires a claim owned by an in-flight approval.
+            await self._escalation_store.remove_expired_async(escalation_id)
             return types.CallToolResult(
                 content=[types.TextContent(
                     type="text",
@@ -2944,45 +3506,10 @@ class SannaGateway:
                 isError=True,
             )
 
-        # Guard: only pending escalations can be approved
-        if entry.status == "approved":
-            logger.warning(
-                "Duplicate approve for %s (status: approved)",
-                escalation_id,
-            )
-            return types.CallToolResult(
-                content=[types.TextContent(
-                    type="text",
-                    text=json.dumps({
-                        "error": "ESCALATION_ALREADY_EXECUTING",
-                        "escalation_id": escalation_id,
-                        "detail": (
-                            "This escalation is already being executed. "
-                            "It may have been approved previously."
-                        ),
-                    }),
-                )],
-                isError=True,
-            )
-        if entry.status == "failed":
-            logger.warning(
-                "Approve attempted for failed escalation %s",
-                escalation_id,
-            )
-            return types.CallToolResult(
-                content=[types.TextContent(
-                    type="text",
-                    text=json.dumps({
-                        "error": "ESCALATION_FAILED",
-                        "escalation_id": escalation_id,
-                        "detail": (
-                            "This escalation previously failed during "
-                            "execution. Create a new escalation to retry."
-                        ),
-                    }),
-                )],
-                isError=True,
-            )
+        # Guard: only pending escalations can be approved (fast path; the
+        # authoritative check is the atomic claim below).
+        if entry.status in ("approved", "failed"):
+            return self._approval_refusal(escalation_id, entry.status)
 
         # Validate approval token (after existence/expiry/status checks)
         if self._require_approval_token:
@@ -3048,116 +3575,35 @@ class SannaGateway:
                 isError=True,
             )
 
-        # Store override reason/detail on entry for receipt
-        entry.override_reason = override_reason
-        entry.override_detail = override_detail
+        # Atomic claim: under the store lock, transition pending -> approved
+        # (with override reason/detail) and persist it.  Concurrent approvals
+        # that passed the checks above race here; exactly one wins and every
+        # other caller is refused before any resolution or dispatch.
+        outcome, claimed = await self._escalation_store.claim_async(
+            escalation_id,
+            override_reason=override_reason,
+            override_detail=override_detail,
+        )
+        if outcome != EscalationStore.CLAIMED:
+            if outcome == "expired":
+                await self._escalation_store.remove_expired_async(escalation_id)
+            return self._approval_refusal(escalation_id, outcome)
+        entry = claimed
 
-        # Mark as approved (keep in store until execution completes)
-        await self._escalation_store.mark_status_async(escalation_id, "approved")
-
-        # Block G deferred: reasoning evaluation for evaluate_before_escalation: false
-        reasoning_evaluation = None
-        if self._reasoning_evaluator:
-            reasoning_config = self._constitution.reasoning
-            if reasoning_config and not reasoning_config.evaluate_before_escalation:
-                try:
-                    reasoning_evaluation = (
-                        await self._reasoning_evaluator.evaluate(
-                            tool_name=entry.original_name,
-                            args=entry.arguments,
-                            enforcement_level="must_escalate",
-                        )
-                    )
-                except Exception:  # Broad catch: reasoning evaluator must not block enforcement
-                    logger.exception(
-                        "Reasoning evaluator error for %s (deferred)",
-                        entry.original_name,
-                    )
-                    from sanna.gateway.receipt_v2 import ReasoningEvaluation
-                    reasoning_evaluation = ReasoningEvaluation(
-                        assurance="none",
-                        checks=[],
-                        overall_score=0.0,
-                        passed=False,
-                        failure_reason="evaluator_error",
-                    )
-
-                # If deferred reasoning fails, deny even after approval
-                if reasoning_evaluation and not reasoning_evaluation.passed:
-                    deny = False
-                    fr = reasoning_evaluation.failure_reason
-
-                    if fr == "missing_required_justification":
-                        if reasoning_config.on_missing_justification == "block":
-                            deny = True
-                    elif reasoning_config.auto_deny_on_reasoning_failure:
-                        deny = True
-                    elif reasoning_config.on_check_error == "block":
-                        deny = True
-
-                    if deny:
-                        await self._escalation_store.mark_status_async(
-                            escalation_id, "failed",
-                        )
-                        from sanna.enforcement import AuthorityDecision as AD
-                        from sanna.receipt import HaltEvent
-
-                        deny_reason = (
-                            f"Reasoning evaluation failed after approval: "
-                            f"{fr}"
-                        )
-                        deny_decision = AD(
-                            decision="halt",
-                            reason=deny_reason,
-                            boundary_type="must_escalate",
-                        )
-                        receipt = self._generate_receipt(
-                            prefixed_name=entry.prefixed_name,
-                            original_name=entry.original_name,
-                            arguments=entry.arguments,
-                            result_text=deny_reason,
-                            decision=deny_decision,
-                            authority_decisions=[{
-                                "action": entry.original_name,
-                                "decision": "halt",
-                                "reason": deny_reason,
-                                "boundary_type": "must_escalate",
-                                "timestamp": datetime.now(
-                                    timezone.utc,
-                                ).isoformat(),
-                            }],
-                            invariants_scope="full",
-                            escalation_id=escalation_id,
-                            escalation_receipt_id=entry.escalation_receipt_id,
-                            escalation_resolution="denied_by_reasoning",
-                            server_name=entry.server_name,
-                            reasoning_evaluation=reasoning_evaluation,
-                        )
-                        self._last_receipt = receipt
-                        await self._persist_receipt_async(receipt)
-
-                        return types.CallToolResult(
-                            content=[types.TextContent(
-                                type="text",
-                                text=deny_reason,
-                            )],
-                            isError=True,
-                        )
-
-        # Look up correct downstream for this escalation
-        ds_state = self._downstream_states.get(entry.server_name)
-        if ds_state is None or ds_state.connection is None:
-            await self._escalation_store.mark_status_async(escalation_id, "failed")
-            return types.CallToolResult(
-                content=[types.TextContent(
-                    type="text",
-                    text=(
-                        f"Gateway not connected to downstream server "
-                        f"'{entry.server_name}'"
-                    ),
-                )],
-                isError=True,
+        # We own the claim.  Every step before the downstream call (policy
+        # re-check, deferred reasoning, connection and circuit-breaker
+        # safeguards) runs in _prepare_claimed_approval; if one raises or the
+        # request is cancelled, nothing was dispatched, so the claim is
+        # released back to pending (a no-op if a step already resolved it).
+        try:
+            early_result, reasoning_evaluation, ds_state = (
+                await self._prepare_claimed_approval(entry)
             )
+        except BaseException:  # Broad catch incl. cancellation: release un-dispatched claim, then re-raise
+            await self._release_approval_claim(escalation_id)
+            raise
+        if early_result is not None:
+            return early_result
 
         try:
             # Strip _justification before forwarding to downstream
@@ -3208,6 +3654,7 @@ class SannaGateway:
             invariants_scope="full",
             escalation_id=escalation_id,
             escalation_receipt_id=entry.escalation_receipt_id,
+            escalation_receipt_fingerprint=entry.escalation_receipt_fingerprint,
             escalation_resolution="approved",
             approval_method=approval_method,
             token_hash=token_hash_for_receipt,
@@ -3222,6 +3669,306 @@ class SannaGateway:
         await self._persist_receipt_async(receipt)
 
         return tool_result
+
+    @staticmethod
+    def _approval_refusal(
+        escalation_id: str, outcome: str, action: str = "approve",
+    ) -> types.CallToolResult:
+        """Error result for an approve/deny that does not own the escalation.
+
+        *outcome* is a non-pending status (``approved`` / ``failed``) or a
+        refused :meth:`EscalationStore.claim_async` /
+        :meth:`EscalationStore.deny_async` outcome.  *action* only labels
+        the log line.
+        """
+        if outcome == "approved":
+            logger.warning(
+                "Refused %s for %s (status: approved, already executing)",
+                action, escalation_id,
+            )
+            payload = {
+                "error": "ESCALATION_ALREADY_EXECUTING",
+                "escalation_id": escalation_id,
+                "detail": (
+                    "This escalation is already being executed. "
+                    "It may have been approved previously."
+                ),
+            }
+        elif outcome == "failed":
+            logger.warning(
+                "Refused %s for failed escalation %s",
+                action, escalation_id,
+            )
+            payload = {
+                "error": "ESCALATION_FAILED",
+                "escalation_id": escalation_id,
+                "detail": (
+                    "This escalation previously failed during "
+                    "execution. Create a new escalation to retry."
+                ),
+            }
+        elif outcome == "expired":
+            payload = {
+                "error": "ESCALATION_EXPIRED",
+                "escalation_id": escalation_id,
+            }
+        else:  # "not_found"
+            payload = {
+                "error": "ESCALATION_NOT_FOUND",
+                "escalation_id": escalation_id,
+            }
+        return types.CallToolResult(
+            content=[types.TextContent(
+                type="text", text=json.dumps(payload),
+            )],
+            isError=True,
+        )
+
+    async def _release_approval_claim(self, escalation_id: str) -> None:
+        """Best-effort return of an un-dispatched claim to ``pending``.
+
+        If the release cannot be persisted the entry stays ``approved``
+        (non-retryable), which is the conservative outcome; the failure is
+        logged rather than masking the caller's original error/result.
+        """
+        try:
+            await self._escalation_store.release_claim_async(escalation_id)
+        except Exception:  # Broad catch: keep conservative claimed state
+            logger.warning(
+                "Could not release approval claim for %s; it remains "
+                "claimed (approved) and will not be re-dispatched",
+                escalation_id,
+                exc_info=True,
+            )
+
+    def _current_terminal_denial(self, entry: PendingEscalation) -> Any:
+        """Return the current cannot_execute decision for *entry*, if any.
+
+        Re-resolves authority against the constitution and operator policy
+        as they are *now*, so a policy that tightened after the escalation
+        was created (or while an approval was in flight) is honored.
+        """
+        if self._constitution is None:
+            return None
+        current = self._resolve_authority_decision(
+            entry.original_name,
+            entry.arguments,
+            self._downstream_states.get(entry.server_name),
+        )
+        return current if self._is_terminal_denial(current) else None
+
+    async def _prepare_claimed_approval(
+        self, entry: PendingEscalation,
+    ) -> tuple[types.CallToolResult | None, Any, _DownstreamState | None]:
+        """Run every pre-dispatch step for an escalation this caller claimed.
+
+        Returns ``(early_result, reasoning_evaluation, ds_state)``.  When
+        *early_result* is not ``None`` the approval was resolved without
+        dispatch (terminal policy denial, deferred-reasoning denial, missing
+        connection, or circuit breaker) and the entry has already been
+        left in a coherent state: removed, ``failed``, or released back to
+        ``pending``.  Otherwise the caller may dispatch to *ds_state*.
+        """
+        escalation_id = entry.escalation_id
+
+        # Terminal denial: re-resolve authority against the current
+        # constitution and operator policy.  A claimed entry whose action is
+        # now cannot_execute must never execute.  Runs only for the single
+        # claim winner, so the denial is resolved (and receipted) once.
+        terminal = self._current_terminal_denial(entry)
+        if terminal is not None:
+            return (
+                await self._deny_terminal_escalation(entry, terminal),
+                None, None,
+            )
+
+        # Block G deferred: reasoning evaluation for evaluate_before_escalation: false
+        reasoning_evaluation = None
+        if self._reasoning_evaluator:
+            reasoning_config = self._constitution.reasoning
+            if reasoning_config and not reasoning_config.evaluate_before_escalation:
+                try:
+                    reasoning_evaluation = (
+                        await self._reasoning_evaluator.evaluate(
+                            tool_name=entry.original_name,
+                            args=entry.arguments,
+                            enforcement_level="must_escalate",
+                        )
+                    )
+                except Exception:  # Broad catch: reasoning evaluator must not block enforcement
+                    logger.exception(
+                        "Reasoning evaluator error for %s (deferred)",
+                        entry.original_name,
+                    )
+                    from sanna.gateway.receipt_v2 import ReasoningEvaluation
+                    reasoning_evaluation = ReasoningEvaluation(
+                        assurance="none",
+                        checks=[],
+                        overall_score=0.0,
+                        passed=False,
+                        failure_reason="evaluator_error",
+                    )
+
+                # If deferred reasoning fails, deny even after approval
+                if reasoning_evaluation and not reasoning_evaluation.passed:
+                    deny = False
+                    fr = reasoning_evaluation.failure_reason
+
+                    if fr == "missing_required_justification":
+                        if reasoning_config.on_missing_justification == "block":
+                            deny = True
+                    elif reasoning_config.auto_deny_on_reasoning_failure:
+                        deny = True
+                    elif reasoning_config.on_check_error == "block":
+                        deny = True
+
+                    if deny:
+                        await self._escalation_store.mark_status_async(
+                            escalation_id, "failed",
+                        )
+                        from sanna.enforcement import AuthorityDecision as AD
+
+                        deny_reason = (
+                            f"Reasoning evaluation failed after approval: "
+                            f"{fr}"
+                        )
+                        deny_decision = AD(
+                            decision="halt",
+                            reason=deny_reason,
+                            boundary_type="must_escalate",
+                        )
+                        receipt = self._generate_receipt(
+                            prefixed_name=entry.prefixed_name,
+                            original_name=entry.original_name,
+                            arguments=entry.arguments,
+                            result_text=deny_reason,
+                            decision=deny_decision,
+                            authority_decisions=[{
+                                "action": entry.original_name,
+                                "decision": "halt",
+                                "reason": deny_reason,
+                                "boundary_type": "must_escalate",
+                                "timestamp": datetime.now(
+                                    timezone.utc,
+                                ).isoformat(),
+                            }],
+                            invariants_scope="full",
+                            escalation_id=escalation_id,
+                            escalation_receipt_id=entry.escalation_receipt_id,
+                            escalation_receipt_fingerprint=entry.escalation_receipt_fingerprint,
+                            escalation_resolution="denied_by_reasoning",
+                            server_name=entry.server_name,
+                            reasoning_evaluation=reasoning_evaluation,
+                        )
+                        self._last_receipt = receipt
+                        await self._persist_receipt_async(receipt)
+
+                        return (
+                            types.CallToolResult(
+                                content=[types.TextContent(
+                                    type="text",
+                                    text=deny_reason,
+                                )],
+                                isError=True,
+                            ),
+                            reasoning_evaluation, None,
+                        )
+
+        # Look up correct downstream for this escalation
+        ds_state = self._downstream_states.get(entry.server_name)
+        if ds_state is None or ds_state.connection is None:
+            await self._escalation_store.mark_status_async(escalation_id, "failed")
+            return (
+                types.CallToolResult(
+                    content=[types.TextContent(
+                        type="text",
+                        text=(
+                            f"Gateway not connected to downstream server "
+                            f"'{entry.server_name}'"
+                        ),
+                    )],
+                    isError=True,
+                ),
+                reasoning_evaluation, None,
+            )
+
+        # Ordinary circuit-breaker safeguards (same gate, probe and
+        # downstream_unhealthy receipt as normal forwarding), evaluated on
+        # the stored escalation arguments.  A blocked approval was never
+        # dispatched, so the claim returns to pending and may be retried
+        # once the downstream recovers.
+        blocked = await self._circuit_gate(
+            entry.prefixed_name, entry.original_name, entry.arguments,
+            ds_state,
+        )
+        if blocked is not None:
+            await self._release_approval_claim(escalation_id)
+            return blocked, reasoning_evaluation, None
+
+        # Policy may have tightened during the awaits above (reasoning
+        # evaluation, circuit probe): re-check immediately before dispatch.
+        terminal = self._current_terminal_denial(entry)
+        if terminal is not None:
+            return (
+                await self._deny_terminal_escalation(entry, terminal),
+                reasoning_evaluation, None,
+            )
+
+        return None, reasoning_evaluation, ds_state
+
+    async def _deny_terminal_escalation(
+        self, entry: PendingEscalation, decision: Any,
+    ) -> types.CallToolResult:
+        """Resolve a pending escalation whose action is cannot_execute.
+
+        Removes the entry (it can never become executable), emits a halt
+        receipt chained to the escalation receipt, and returns an error
+        result.  The downstream is never called.
+        """
+        from sanna.receipt import HaltEvent
+
+        await self._escalation_store.remove_async(entry.escalation_id)
+
+        result_text = f"Action denied by policy: {decision.reason}"
+        logger.warning(
+            "DENY approval of %s for %s: %s",
+            entry.escalation_id, entry.original_name, decision.reason,
+        )
+        enforcement_obj = HaltEvent(
+            halted=True,
+            reason=decision.reason,
+            failed_checks=[],
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            enforcement_mode="halt",
+        )
+        receipt = self._generate_receipt(
+            prefixed_name=entry.prefixed_name,
+            original_name=entry.original_name,
+            arguments=entry.arguments,
+            result_text=result_text,
+            decision=decision,
+            authority_decisions=[{
+                "action": entry.original_name,
+                "decision": decision.decision,
+                "reason": decision.reason,
+                "boundary_type": decision.boundary_type,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }],
+            invariants_scope="full",
+            enforcement=enforcement_obj,
+            escalation_id=entry.escalation_id,
+            escalation_receipt_id=entry.escalation_receipt_id or None,
+            escalation_receipt_fingerprint=entry.escalation_receipt_fingerprint,
+            escalation_resolution="denied_by_policy",
+            server_name=entry.server_name,
+        )
+        self._last_receipt = receipt
+        await self._persist_receipt_async(receipt)
+
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=result_text)],
+            isError=True,
+        )
 
     async def _handle_deny(
         self, arguments: dict[str, Any],
@@ -3259,34 +4006,16 @@ class SannaGateway:
                 isError=True,
             )
 
-        entry = self._escalation_store.get(escalation_id)
-        if entry is None:
-            return types.CallToolResult(
-                content=[types.TextContent(
-                    type="text",
-                    text=json.dumps({
-                        "error": "ESCALATION_NOT_FOUND",
-                        "escalation_id": escalation_id,
-                    }),
-                )],
-                isError=True,
-            )
-
-        if self._escalation_store.is_expired(entry):
-            await self._escalation_store.remove_async(escalation_id)
-            return types.CallToolResult(
-                content=[types.TextContent(
-                    type="text",
-                    text=json.dumps({
-                        "error": "ESCALATION_EXPIRED",
-                        "escalation_id": escalation_id,
-                    }),
-                )],
-                isError=True,
-            )
-
-        # Remove from store (resolved)
-        await self._escalation_store.remove_async(escalation_id)
+        # Atomic pending-only denial: under the store lock, re-read the entry
+        # and remove it only if it is still pending, persisting the removal
+        # before any receipt.  An escalation claimed by an approval (in
+        # flight, status approved) or failed is refused without a receipt, so
+        # concurrent approve/deny requests yield exactly one final outcome.
+        # If the removal cannot be persisted the entry stays pending and the
+        # error propagates (no receipt).
+        outcome, entry = await self._escalation_store.deny_async(escalation_id)
+        if outcome != EscalationStore.DENIED:
+            return self._approval_refusal(escalation_id, outcome, action="deny")
 
         result_text = (
             f"Escalation {escalation_id} denied by user. "
@@ -3330,6 +4059,7 @@ class SannaGateway:
             enforcement=enforcement_obj,
             escalation_id=escalation_id,
             escalation_receipt_id=entry.escalation_receipt_id,
+            escalation_receipt_fingerprint=entry.escalation_receipt_fingerprint,
             escalation_resolution="denied",
             server_name=entry.server_name,
         )
@@ -3350,6 +4080,33 @@ class SannaGateway:
 
     # -- error receipt generation (Block F) -----------------------------------
 
+    def _applicable_boundary_type(
+        self,
+        original_name: str,
+        arguments: dict[str, Any],
+        server_name: str | None,
+    ) -> str:
+        """Authority boundary that applies to a call, for a receipt whose
+        outcome was not an authority decision (e.g. a downstream failure).
+
+        Resolved exactly as for an enforced call (operator policy, then the
+        constitution's authority boundaries); a value outside the protocol
+        ``authority_decisions[].boundary_type`` enum becomes
+        ``"uncategorized"``.
+        """
+        if self._constitution is None:
+            return "uncategorized"
+        ds_state = (
+            self._downstream_states.get(server_name)
+            if server_name is not None else None
+        )
+        boundary = self._resolve_authority_decision(
+            original_name, arguments, ds_state,
+        ).boundary_type
+        if boundary in _AUTHORITY_BOUNDARY_TYPES:
+            return boundary
+        return "uncategorized"
+
     def _generate_error_receipt(
         self,
         *,
@@ -3358,7 +4115,7 @@ class SannaGateway:
         arguments: dict[str, Any],
         error_text: str,
         server_name: str | None = None,
-        boundary_type: str = "execution_failed",
+        failure_class: str = "execution_failed",
         reasoning_evaluation: Any = None,
     ) -> dict:
         """Generate an error receipt for downstream failures.
@@ -3367,11 +4124,16 @@ class SannaGateway:
         error occurs.
 
         Args:
-            boundary_type: The failure classification.  Use
+            failure_class: Diagnostic failure classification, e.g.
                 ``"downstream_unhealthy"`` for connection/circuit-breaker
-                failures and ``"execution_failed"`` for downstream
-                runtime errors.  Policy blocks use ``"cannot_execute"``
-                (set elsewhere, not here).
+                failures or ``"execution_failed"`` for downstream runtime
+                errors.  It is recorded in the ``com.sanna.gateway``
+                extension (``boundary_type`` / ``enforcement.level``) and in
+                the decision reason, never as the protocol
+                ``authority_decisions[].boundary_type``, which carries the
+                authority boundary that applies to the call
+                (``cannot_execute`` / ``must_escalate`` / ``can_execute``)
+                or ``uncategorized``.
             reasoning_evaluation: Optional reasoning evaluation result
                 to preserve in the error receipt for audit purposes.
         """
@@ -3380,14 +4142,16 @@ class SannaGateway:
 
         decision = AuthorityDecision(
             decision="halt",
-            reason=f"Downstream error: {error_text}",
-            boundary_type=boundary_type,
+            reason=f"Downstream error ({failure_class}): {error_text}",
+            boundary_type=failure_class,
         )
         authority_decisions = [{
             "action": original_name,
             "decision": "halt",
             "reason": decision.reason,
-            "boundary_type": boundary_type,
+            "boundary_type": self._applicable_boundary_type(
+                original_name, arguments, server_name,
+            ),
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }]
         enforcement_obj = HaltEvent(
@@ -3426,6 +4190,7 @@ class SannaGateway:
         enforcement: Any = None,
         escalation_id: str | None = None,
         escalation_receipt_id: str | None = None,
+        escalation_receipt_fingerprint: str | None = None,
         escalation_resolution: str | None = None,
         approval_method: str | None = None,
         token_hash: str | None = None,
@@ -3434,6 +4199,7 @@ class SannaGateway:
         server_name: str | None = None,
         downstream_is_error: bool = False,
         reasoning_evaluation: Any = None,
+        result_echoes_arguments: bool = False,
     ) -> dict:
         """Generate and optionally sign a gateway receipt.
 
@@ -3443,6 +4209,29 @@ class SannaGateway:
         auditability.  The ``_justification`` key in arguments is
         extracted and hashed separately, then stripped from the
         forwarded arguments.
+
+        Content mode (spec Section 2.14) is honored on the receipt only;
+        downstream forwarding and the agent-facing result are unaffected:
+
+        - ``hashes_only``: ``inputs`` / ``outputs`` are stored as empty
+          objects while the original ``context_hash`` / ``output_hash`` are
+          preserved (the TS gateway shape). ``extensions["com.sanna.gateway"]``
+          carries the Appendix E.4 declaration (``content_mode``,
+          ``content_mode_source``, ``content_stripped``) plus the
+          ``content_omission`` object matching the TS producer, all inside
+          the fingerprint.
+        - ``redacted``: spec section 2.11.1 markers are applied to
+          ``inputs.context`` / ``outputs.response``. A configured
+          ``RedactionConfig`` field selection is honored as-is; without one,
+          both slots are marked.
+
+        In either mode, and whenever markers are applied, duplicate copies
+        of call content are protected too: ``checks[].evidence`` snippets,
+        custom-evaluator ``checks[].details`` / exception text (label kept),
+        free-text reasoning check details (codes and numbers kept),
+        arg-bearing ``authority_decisions`` keys, and (when
+        ``result_echoes_arguments``) a result text that embeds the arguments
+        whenever the arguments slot is protected.
         """
         from sanna.middleware import (
             generate_constitution_receipt,
@@ -3571,11 +4360,80 @@ class SannaGateway:
         if override_detail:
             extensions["gateway"]["override_detail"] = override_detail
 
+        # Content mode (spec Section 2.14). Receipt-only: forwarding and the
+        # agent-facing result were produced above from the raw values.
+        content_mode = self._content_mode or None
+        hashes_only = content_mode == "hashes_only"
+        if hashes_only:
+            # Content is stripped, not marked, so the original digests stay.
+            marker_fields: list[str] = []
+        elif self._redaction_config.enabled:
+            marker_fields = list(self._redaction_config.fields)
+        elif content_mode == "redacted":
+            marker_fields = ["arguments", "result_text"]
+        else:
+            marker_fields = []
+        if (
+            result_echoes_arguments
+            and "arguments" in marker_fields
+            and "result_text" not in marker_fields
+        ):
+            marker_fields.append("result_text")
+        protect_duplicates = (
+            hashes_only or content_mode == "redacted" or bool(marker_fields)
+        )
+
+        if hashes_only:
+            # Spec Appendix E.4 declaration, bound by extensions_hash.
+            declaration: dict[str, Any] = {
+                "content_mode": "hashes_only",
+                "content_stripped": True,
+                # Matches TS hashesOnlyContentOmission() exactly.
+                "content_omission": {
+                    "content_mode": "hashes_only",
+                    "omitted_paths": ["inputs", "outputs"],
+                    "retained_digests": ["context_hash", "output_hash"],
+                    "independently_rehashable": False,
+                },
+            }
+            source = getattr(self, "_content_mode_source", None)
+            if source:
+                declaration["content_mode_source"] = source
+            extensions["com.sanna.gateway"].update(declaration)
+
+        if protect_duplicates and authority_decisions:
+            authority_decisions = _protect_decision_arguments(
+                authority_decisions,
+            )
+        # Before receipt generation so extensions_hash binds the protected form.
+        reasoning_dict = extensions["com.sanna.gateway"].get(
+            "reasoning_evaluation",
+        )
+        if protect_duplicates and isinstance(reasoning_dict, dict):
+            _protect_reasoning_details(reasoning_dict, content_mode)
+
         # PY10: Receipt chaining — link to prior receipt if available
         parent_receipts_list = None
-        if escalation_receipt_id:
-            # Escalation approval: chain to the escalation receipt
-            parent_receipts_list = [escalation_receipt_id]
+        if escalation_resolution is not None:
+            # Escalation resolution: chain ONLY to the original escalation
+            # receipt's full_fingerprint (spec 2.12; the receipt_id UUID is
+            # a lookup/extension ID, not a parent link).  Pending entries
+            # persisted by older SDKs carry no fingerprint — emit no parent
+            # rather than an unrelated latest fingerprint.
+            if (
+                isinstance(escalation_receipt_fingerprint, str)
+                and _FULL_FINGERPRINT_RE.fullmatch(
+                    escalation_receipt_fingerprint,
+                )
+            ):
+                parent_receipts_list = [escalation_receipt_fingerprint]
+            else:
+                logger.warning(
+                    "Escalation %s has no recorded escalation receipt "
+                    "fingerprint; resolution receipt emitted without "
+                    "parent_receipts",
+                    escalation_id,
+                )
         elif self._last_receipt_fingerprint:
             parent_receipts_list = [self._last_receipt_fingerprint]
 
@@ -3606,10 +4464,36 @@ class SannaGateway:
         # signature covers the markers (not the original PII).  The
         # verifier recognises the markers and can confirm content
         # integrity via the embedded original_hash.
-        if self._redaction_config.enabled:
+        # Empty arguments / an empty result are still call content of a
+        # selected field, so they are marked too (marker of ""), keeping a
+        # content_mode='redacted' declaration backed by a valid marker.
+        if marker_fields:
             receipt, _redacted = _apply_redaction_markers(
-                receipt, self._redaction_config.fields,
+                receipt, marker_fields, mark_empty=True,
             )
+
+        # Check evidence quotes context/output snippets; protect it and
+        # rebind the fingerprint (evidence feeds checks_hash) before signing.
+        if protect_duplicates and _protect_check_evidence(
+            receipt, content_mode,
+        ):
+            from sanna.fingerprint import compute_fingerprints
+
+            fps = compute_fingerprints(receipt)
+            if fps is None:
+                raise ValueError(
+                    "compute_fingerprints returned None after evidence "
+                    f"protection for cv={receipt.get('checks_version')!r}"
+                )
+            receipt["full_fingerprint"] = fps.full_fingerprint
+            receipt["receipt_fingerprint"] = fps.receipt_fingerprint
+
+        # hashes_only: strip content last. context_hash / output_hash keep
+        # the digests of the original content and the fingerprint already
+        # binds them, so stripping does not change the fingerprint.
+        if hashes_only:
+            receipt["inputs"] = {}
+            receipt["outputs"] = {}
 
         # Sign receipt if key provided
         if self._signing_key_path is not None:

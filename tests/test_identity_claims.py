@@ -854,7 +854,7 @@ class TestBundleIdentity:
         signed_const = sign_constitution(const, private_key_path=str(author_priv))
         path = tmp_path / "const.yaml"
         save_constitution(signed_const, path)
-        approve_constitution(path, approver_priv, "bob@test.com", "VP", "1", verify_author_sig=False)
+        approve_constitution(path, approver_priv, "bob@test.com", "VP", "1", author_public_key_path=str(author_pub))
 
         @sanna_observe(
             require_constitution_sig=False,
@@ -901,7 +901,7 @@ class TestBundleIdentity:
         signed_const = sign_constitution(const, private_key_path=str(author_priv))
         path = tmp_path / "const.yaml"
         save_constitution(signed_const, path)
-        approve_constitution(path, approver_priv, "bob@test.com", "VP", "1", verify_author_sig=False)
+        approve_constitution(path, approver_priv, "bob@test.com", "VP", "1", author_public_key_path=str(author_pub))
 
         @sanna_observe(
             require_constitution_sig=False,

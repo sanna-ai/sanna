@@ -343,3 +343,29 @@ Because they operate via monkeypatching in the same Python process, any code run
 | Adversarial code that may attempt to bypass governance | Tier 1 or Tier 2 (gateway — out-of-process) |
 
 The gateway architecture (Tiers 1 and 2) provides process-level isolation: the governed code runs in a separate process and communicates via MCP stdio transport. It cannot access or modify the gateway's enforcement logic.
+
+## Verifier-First Staging (reader before writer)
+
+*This is 1.6.0 release-candidate guidance and does not state that 1.6.0 is published.* Both runtimes follow the full runbook in the TypeScript repo at `sanna-ts/docs/verifier-first-staging.md`, which covers the broker contract, service isolation, canaries, negative cases, the boundary inventory, the writer switch and rollback. The Python details are below. Paths and key names are examples.
+
+**Install.** For the 1.6.0 handoff, follow the single installation recipe in §3 of `sanna-ts/docs/verifier-first-staging.md`. Do not use a separate Python procedure. That recipe takes the top-level `artifacts/SHA256SUMS` digest from the coordinator's trusted handoff and verifies a copy of the delivered tree. It installs `artifacts/python/requirements.lock` hash-pinned and offline from `artifacts/python/wheelhouse` on CPython 3.10 for macOS arm64, the platform those wheels target. The reader goes into a new venv that shares nothing with any writer environment. The install steps run unprivileged without `sudo`, so they can be rehearsed in a fresh staging directory from a relocated copy of the handoff, and paths may contain spaces. Before installing, the recipe captures the dependency graph of every writer recorded in the phase 0 inventory, or an explicit record that a host has none. A failed capture stops the install. It compares that graph after the install and after the broker switch. Deployment is a separate step: `root:wheel` ownership, read-only trees and the service-identity checks. A new version goes into a new directory.
+
+The lock pins every runtime dependency with `==` and `--hash=sha256:...`. Before publication the sanna line is `sanna==1.6.0 --hash=sha256:<candidate wheel digest>`, resolved from the wheelhouse only. After publication, drop `--no-index --find-links` and pin the PyPI wheel digest.
+
+**Invocation.** A broker runs this argv with no shell, a fresh environment and a timeout. It pins both the interpreter and the script.
+
+```json
+["/opt/sanna-verify/py-1.6.0/venv/bin/python", "-I",
+ "/opt/sanna-verify/py-1.6.0/venv/bin/sanna-verify",
+ "/var/lib/sanna-verify/work/7f3c9a1e.json",
+ "--strict", "--public-key", "/etc/sanna-verify/keys/issuer-gateway-prod.pem",
+ "--format", "json"]
+```
+
+The caller sends only a receipt ID. The broker copies that receipt into an immutable broker-named file, verifies the copy, and passes the same copy downstream on accept. Operators choose the public key per issuer. The broker refuses requests that carry flags, file names, keys, an executable or environment values, and never adds `--schema`, `--receipt-set`, `--constitution*`, `--approver-public-key`, `aarm` or `-o/--output`.
+
+**Acceptance.** Accept only on exit `0` with one JSON object showing `"valid": true` and `"signature_verified": true`. Exits `2` through `5`, a timeout, a signal and non-JSON output are all rejects. The TypeScript verifier has different exit codes, JSON fields and `--version` text, so brokers parse each runtime separately. It also has an existing receipt-timestamp window that the Python reader lacks. It rejects timestamps more than 5 minutes ahead of the host clock or earlier than 2024-01-01.
+
+**Boundary.** The venv also holds writer commands (`sanna-generate`, `sanna-keygen`, `sanna-sign-constitution`, `sanna-create-bundle`, `sanna`) and the full library. The broker and a dedicated service identity form the security boundary. That identity can read the venv, the pinned interpreter, receipts and public keys, and can write none of them or the receipt store. It holds no signing keys or other credentials. Callers get no shell, interpreter, package manager or access to the venv.
+
+**Writer gate.** Writers stay on hold until every in-scope reader has production evidence that it accepts the original historical TypeScript full-content signed receipt (`tests/fixtures/historical-ts-unicode-full-receipt.json`, sha256 `8ba36bd075e515d28d195b0d641b08a6c19ba54a07a65cefb3898260866cfb32`, key `tests/.test_keys/historical-ts-unicode.pub`) and new signed Python and TypeScript receipts, and rejects the runbook's negative cases. Bundles, approval chains and receipt sets pass their own gates. Rollback stops new writers first and keeps the 1.6.0 readers running while new-format receipts can still arrive.

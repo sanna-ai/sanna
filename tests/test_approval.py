@@ -592,7 +592,7 @@ class TestApproveConstitution:
         from sanna.constitution import approve_constitution
         path, _, _ = signed_constitution_path
         approver_priv, _ = approver_keypair
-        record = approve_constitution(path, approver_priv, "jane@co.com", "VP Risk", "1", verify_author_sig=False)
+        record = approve_constitution(path, approver_priv, "jane@co.com", "VP Risk", "1", author_public_key_path=str(signed_constitution_path[2]))
         assert record.status == "approved"
         assert record.approver_id == "jane@co.com"
         assert record.approver_role == "VP Risk"
@@ -609,7 +609,7 @@ class TestApproveConstitution:
         from sanna.hashing import canonical_json_bytes
         path, _, _ = signed_constitution_path
         approver_priv, approver_pub = approver_keypair
-        record = approve_constitution(path, approver_priv, "jane@co.com", "VP Risk", "1", verify_author_sig=False)
+        record = approve_constitution(path, approver_priv, "jane@co.com", "VP Risk", "1", author_public_key_path=str(signed_constitution_path[2]))
         # Reconstruct signable dict and verify
         signable = _approval_record_to_signable_dict(record)
         data = canonical_json_bytes(signable)
@@ -617,14 +617,14 @@ class TestApproveConstitution:
         assert verify_signature(data, record.approval_signature, pub_key) is True
 
     def test_approval_content_hash_matches_constitution(self, signed_constitution_path, approver_keypair):
-        """content_hash in the approval must match the constitution's content hash."""
-        from sanna.constitution import approve_constitution, compute_content_hash, load_constitution
+        """content_hash in the approval must match the exact-revision digest."""
+        from sanna.constitution import approve_constitution, compute_approval_revision_hash, load_constitution
         path, _, _ = signed_constitution_path
         approver_priv, _ = approver_keypair
-        record = approve_constitution(path, approver_priv, "jane@co.com", "VP Risk", "1", verify_author_sig=False)
+        record = approve_constitution(path, approver_priv, "jane@co.com", "VP Risk", "1", author_public_key_path=str(signed_constitution_path[2]))
         # Reload and verify
         reloaded = load_constitution(str(path))
-        expected_hash = compute_content_hash(reloaded)
+        expected_hash = compute_approval_revision_hash(reloaded)
         assert record.content_hash == expected_hash
 
     def test_approval_persisted_to_yaml(self, signed_constitution_path, approver_keypair):
@@ -632,7 +632,7 @@ class TestApproveConstitution:
         from sanna.constitution import approve_constitution, load_constitution
         path, _, _ = signed_constitution_path
         approver_priv, _ = approver_keypair
-        approve_constitution(path, approver_priv, "jane@co.com", "VP Risk", "1", verify_author_sig=False)
+        approve_constitution(path, approver_priv, "jane@co.com", "VP Risk", "1", author_public_key_path=str(signed_constitution_path[2]))
         reloaded = load_constitution(str(path))
         assert reloaded.approval is not None
         assert reloaded.approval.is_approved is True
@@ -645,7 +645,7 @@ class TestApproveConstitution:
         before = load_constitution(str(path))
         original_sig = before.provenance.signature.value
         approver_priv, _ = approver_keypair
-        approve_constitution(path, approver_priv, "jane@co.com", "VP Risk", "1", verify_author_sig=False)
+        approve_constitution(path, approver_priv, "jane@co.com", "VP Risk", "1", author_public_key_path=str(signed_constitution_path[2]))
         after = load_constitution(str(path))
         assert after.provenance.signature.value == original_sig
 
@@ -656,11 +656,11 @@ class TestApproveConstitution:
         path, _, _ = signed_constitution_path
         approver_priv, _ = approver_keypair
         # First approval
-        record1 = approve_constitution(path, approver_priv, "jane@co.com", "VP Risk", "1", verify_author_sig=False)
+        record1 = approve_constitution(path, approver_priv, "jane@co.com", "VP Risk", "1", author_public_key_path=str(signed_constitution_path[2]))
         # Second approval should warn
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
-            record2 = approve_constitution(path, approver_priv, "jane@co.com", "VP Risk", "2", verify_author_sig=False)
+            record2 = approve_constitution(path, approver_priv, "jane@co.com", "VP Risk", "2", author_public_key_path=str(signed_constitution_path[2]))
             overwrite_warnings = [x for x in w if "Overwriting" in str(x.message)]
             assert len(overwrite_warnings) >= 1
         assert record2.previous_version_hash == record1.content_hash
@@ -670,10 +670,10 @@ class TestApproveConstitution:
         """Using the same key for author and approver should emit a warning."""
         import warnings
         from sanna.constitution import approve_constitution
-        path, author_priv, _ = signed_constitution_path
+        path, author_priv, author_pub = signed_constitution_path
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
-            approve_constitution(path, author_priv, "author@co.com", "Author", "1", verify_author_sig=False)
+            approve_constitution(path, author_priv, "author@co.com", "Author", "1", author_public_key_path=str(author_pub))
             same_key_warnings = [x for x in w if "identical" in str(x.message)]
             assert len(same_key_warnings) >= 1
 
@@ -689,18 +689,19 @@ class TestApproveConstitution:
     def test_missing_approver_key_raises(self, signed_constitution_path):
         """approve_constitution(, verify_author_sig=False) should raise when approver key file doesn't exist."""
         from sanna.constitution import approve_constitution
-        path, _, _ = signed_constitution_path
+        path, _, author_pub = signed_constitution_path
         with pytest.raises(FileNotFoundError):
             approve_constitution(
-                path, "/nonexistent/key.pem", "x@x.com", "role", "1"
-            , verify_author_sig=False)
+                path, "/nonexistent/key.pem", "x@x.com", "role", "1",
+                author_public_key_path=str(author_pub),
+            )
 
     def test_approval_approved_at_is_iso8601(self, signed_constitution_path, approver_keypair):
         """approved_at should be a valid ISO 8601 timestamp."""
         from sanna.constitution import approve_constitution
         path, _, _ = signed_constitution_path
         approver_priv, _ = approver_keypair
-        record = approve_constitution(path, approver_priv, "jane@co.com", "VP Risk", "1", verify_author_sig=False)
+        record = approve_constitution(path, approver_priv, "jane@co.com", "VP Risk", "1", author_public_key_path=str(signed_constitution_path[2]))
         # Should be parseable as ISO 8601
         from datetime import datetime
         dt = datetime.fromisoformat(record.approved_at.replace("Z", "+00:00"))
@@ -761,7 +762,7 @@ class TestApproveConstitution:
         from sanna.hashing import canonical_json_bytes
         path, _, _ = signed_constitution_path
         approver_priv, approver_pub = approver_keypair
-        record = approve_constitution(path, approver_priv, "jane@co.com", "VP Risk", "1", verify_author_sig=False)
+        record = approve_constitution(path, approver_priv, "jane@co.com", "VP Risk", "1", author_public_key_path=str(signed_constitution_path[2]))
         # Tamper with signature
         signable = _approval_record_to_signable_dict(record)
         data = canonical_json_bytes(signable)
@@ -774,7 +775,7 @@ class TestApproveConstitution:
         from sanna.constitution import approve_constitution, load_constitution
         path, _, _ = signed_constitution_path
         approver_priv, _ = approver_keypair
-        approve_constitution(path, approver_priv, "jane@co.com", "VP Risk", "3.1", verify_author_sig=False)
+        approve_constitution(path, approver_priv, "jane@co.com", "VP Risk", "3.1", author_public_key_path=str(signed_constitution_path[2]))
         loaded = load_constitution(str(path))
         assert loaded.approval is not None
         assert loaded.approval.is_approved is True
@@ -930,7 +931,7 @@ class TestConstitutionRefApproval:
         signed = sign_constitution(const, private_key_path=str(author_priv))
         path = tmp_path / "approved.yaml"
         save_constitution(signed, path)
-        approve_constitution(path, approver_priv, "jane@co.com", "VP Risk", "1.0", verify_author_sig=False)
+        approve_constitution(path, approver_priv, "jane@co.com", "VP Risk", "1.0", author_public_key_path=str(author_pub))
         return path, author_priv, author_pub, approver_priv, approver_pub
 
     def test_receipt_ref_includes_approval(self, signed_and_approved):
@@ -1052,7 +1053,7 @@ class TestApprovalVerification:
         signed = sign_constitution(const, private_key_path=str(author_priv))
         const_path = tmp_path / "lifecycle.yaml"
         save_constitution(signed, const_path)
-        approve_constitution(const_path, approver_priv, "jane@co.com", "VP Risk", "1", verify_author_sig=False)
+        approve_constitution(const_path, approver_priv, "jane@co.com", "VP Risk", "1", author_public_key_path=str(author_pub))
 
         @sanna_observe(require_constitution_sig=False, constitution_path=str(const_path), private_key_path=str(author_priv))
         def agent(query, context):
@@ -1291,7 +1292,7 @@ class TestApprovalVerification:
         """Approved constitution without approver key emits warning."""
         from sanna.verify import _verify_approval_chain
         from sanna.constitution import ApprovalChain, ApprovalRecord, approve_constitution
-        author_priv, _ = generate_keypair(tmp_path / "keys")
+        author_priv, author_pub = generate_keypair(tmp_path / "keys")
         approver_priv, _ = generate_keypair(tmp_path / "approver_keys")
         const = Constitution(
             schema_version="0.1.0",
@@ -1306,7 +1307,7 @@ class TestApprovalVerification:
         signed = sign_constitution(const, private_key_path=str(author_priv))
         const_path = tmp_path / "warn.yaml"
         save_constitution(signed, const_path)
-        approve_constitution(const_path, approver_priv, "jane@co.com", "VP Risk", "1", verify_author_sig=False)
+        approve_constitution(const_path, approver_priv, "jane@co.com", "VP Risk", "1", author_public_key_path=str(author_pub))
         loaded = load_constitution(str(const_path))
         receipt = {"constitution_ref": {}}
         # No approver key provided
@@ -1357,7 +1358,7 @@ class TestFingerprintExcludesApproval:
         # Now approve and generate a new receipt with SAME inputs
         approved_path = tmp_path / "approved.yaml"
         save_constitution(signed, approved_path)
-        approve_constitution(approved_path, approver_priv, "jane@co.com", "VP Risk", "1", verify_author_sig=False)
+        approve_constitution(approved_path, approver_priv, "jane@co.com", "VP Risk", "1", author_public_key_path=str(author_pub))
 
         @sanna_observe(require_constitution_sig=False, constitution_path=str(approved_path), private_key_path=str(author_priv))
         def agent_after(query, context):
@@ -1475,7 +1476,7 @@ class TestReceiptAlwaysCarriesApprovalStatus:
         """Receipt from approved constitution has full constitution_approval record."""
         from sanna.middleware import sanna_observe
         from sanna.constitution import approve_constitution
-        author_priv, _ = generate_keypair(tmp_path / "keys")
+        author_priv, author_pub = generate_keypair(tmp_path / "keys")
         approver_priv, _ = generate_keypair(tmp_path / "approver_keys")
         const = Constitution(
             schema_version="0.1.0",
@@ -1490,7 +1491,7 @@ class TestReceiptAlwaysCarriesApprovalStatus:
         signed = sign_constitution(const, private_key_path=str(author_priv))
         const_path = tmp_path / "approved.yaml"
         save_constitution(signed, const_path)
-        approve_constitution(const_path, approver_priv, "jane@co.com", "VP Risk", "1", verify_author_sig=False)
+        approve_constitution(const_path, approver_priv, "jane@co.com", "VP Risk", "1", author_public_key_path=str(author_pub))
 
         @sanna_observe(require_constitution_sig=False, constitution_path=str(const_path), private_key_path=str(author_priv))
         def agent(query, context):

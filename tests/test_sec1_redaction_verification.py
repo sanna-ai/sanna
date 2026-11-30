@@ -731,8 +731,12 @@ class TestMarkerDetection:
 class TestEdgeCases:
     """Edge cases for redaction markers."""
 
-    def test_empty_context_not_redacted(self, tmp_path):
-        """Empty/None context values are not replaced with markers."""
+    def test_empty_selected_payloads_get_empty_markers(self, tmp_path):
+        """Empty arguments / result in selected slots get the marker of "".
+
+        An empty payload is still call content of a selected field; leaving
+        the slot unmarked would leave the redaction declaration unbacked.
+        """
         pytest.importorskip("mcp")
         from sanna.gateway.config import RedactionConfig
         from sanna.gateway.server import SannaGateway, DownstreamSpec
@@ -756,20 +760,16 @@ class TestEdgeCases:
             gw, arguments={}, result_text="",
         )
 
-        # Fields with no content should not become markers
-        context = receipt.get("inputs", {}).get("context")
-        response = receipt.get("outputs", {}).get("response")
-        if context is not None:
-            # context could be "" or None or a marker -- if empty, should not be a marker
-            if isinstance(context, str) and context == "":
-                pass  # expected
-            elif context is None:
-                pass  # expected
-            else:
-                # It's okay if it's a string like "{}" from json.dumps({})
-                assert isinstance(context, str), (
-                    "Empty arguments should not produce a redaction marker"
-                )
+        import hashlib
+        empty_marker = {
+            "__redacted__": True,
+            "original_hash": hashlib.sha256(b"").hexdigest(),
+        }
+        assert receipt["inputs"]["context"] == empty_marker
+        assert receipt["outputs"]["response"] == empty_marker
+        assert receipt["redacted_fields"] == [
+            "inputs.context", "outputs.response",
+        ]
 
     def test_redacted_receipt_no_pii_in_redacted_fields(self, tmp_path):
         """PII must not appear in redacted fields (inputs/outputs) of persisted file."""

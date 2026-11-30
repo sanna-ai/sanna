@@ -48,6 +48,7 @@ path between check and exec) cannot be prevented in userspace.
 
 from __future__ import annotations
 
+import copy
 import errno
 import logging
 import os
@@ -61,7 +62,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from ..constitution import load_constitution, constitution_to_receipt_ref
+from ..constitution import (
+    load_constitution,
+    constitution_to_receipt_ref,
+    compute_constitution_hash,
+)
 from ..hashing import hash_obj, hash_text, EMPTY_HASH
 from ..receipt import (
     generate_receipt,
@@ -72,6 +77,8 @@ from ..receipt import (
     CHECKS_VERSION,
 )
 from ..anomaly import redact_attempted_field
+from ..fingerprint import compute_fingerprints
+from ..redaction import _apply_redaction_markers, _make_redaction_marker
 from ..sinks.sink import ReceiptSink, SinkResult, FailurePolicy
 from .cli_authority import evaluate_cli_authority, CliAuthorityDecision
 
@@ -81,6 +88,20 @@ _MODE_TO_ENFORCEMENT_LEVEL = {
     "enforce": "halt",
     "audit": "warn",
     "passthrough": "log",
+}
+
+# Content modes under which raw runtime command data never appears in clear.
+_PRIVATE_CONTENT_MODES = frozenset({"redacted", "hashes_only"})
+
+# Exact hashes_only omission declaration recorded at
+# extensions["com.sanna.interceptor"]["content_omission"]. Must equal
+# verify._HASHES_ONLY_CONTENT_OMISSION and the TS interceptor writers'
+# hashesOnlyContentOmission() (cross-SDK shape).
+_HASHES_ONLY_CONTENT_OMISSION = {
+    "content_mode": "hashes_only",
+    "omitted_paths": ["inputs", "outputs"],
+    "retained_digests": ["context_hash", "output_hash"],
+    "independently_rehashable": False,
 }
 
 
@@ -182,8 +203,20 @@ def patch_subprocess(
 
     constitution = load_constitution(constitution_path)
 
+    # One reference for the session: manifest, anomaly and ordinary receipts
+    # all name the same loaded policy.
+    constitution_ref = None
+    constitution_ref_error = None
+    try:
+        constitution_ref = _build_cli_constitution_ref(constitution)
+    except Exception as exc:
+        constitution_ref_error = exc
+        logger.debug("Could not build constitution_ref", exc_info=True)
+
     _state.update({
         "constitution": constitution,
+        "constitution_ref": constitution_ref,
+        "constitution_ref_error": constitution_ref_error,
         "constitution_path": constitution_path,
         "sink": sink,
         "agent_id": agent_id,
@@ -249,8 +282,10 @@ def patch_subprocess(
         _emit_cli_session_manifest()
     except Exception as exc:
         if mode == "enforce":
-            _patched = False
-            unpatch_subprocess()
+            # Roll back unconditionally: restore every original captured
+            # above and clear state, so no governed wrapper outlives the
+            # rejected start and a retry captures the real originals.
+            _rollback_patches()
             raise RuntimeError(
                 f"sanna CLI interceptor: failed to emit session_manifest "
                 f"receipt in enforce mode; refusing to start. Cause: {exc}"
@@ -282,28 +317,76 @@ def unpatch_subprocess() -> None:
     For untrusted code isolation, use the SannaGateway architecture
     (out-of-process MCP enforcement proxy) instead.
     """
-    global _patched
-
     if not _patched:
         return
+    _rollback_patches()
 
-    subprocess.run = _originals["subprocess.run"]
-    subprocess.Popen = _originals["subprocess.Popen"]
-    subprocess.call = _originals["subprocess.call"]
-    subprocess.check_call = _originals["subprocess.check_call"]
-    subprocess.check_output = _originals["subprocess.check_output"]
-    os.system = _originals["os.system"]
 
-    # Restore os.exec*, os.spawn*, os.popen
+def _rollback_patches() -> None:
+    """Restore every captured original and clear all interceptor state.
+
+    Unconditional (does not consult ``_patched``), so a failed start can
+    undo whatever it installed.
+    """
+    global _patched
+
     for key, orig in _originals.items():
-        if key.startswith("os.") and key != "os.system":
-            attr_name = key.split(".", 1)[1]
-            setattr(os, attr_name, orig)
+        mod_name, attr_name = key.split(".", 1)
+        setattr(subprocess if mod_name == "subprocess" else os, attr_name, orig)
 
     _originals.clear()
     _state.clear()
     _patched_os_funcs.clear()
     _patched = False
+
+
+# =============================================================================
+# CONSTITUTION REFERENCE
+# =============================================================================
+
+def _build_cli_constitution_ref(constitution) -> dict:
+    """constitution_ref naming the loaded policy; built once at startup.
+
+    A stored ``policy_hash`` (hashed or signed policy) keeps the established
+    ``constitution_to_receipt_ref`` reference unchanged. An authored policy
+    loaded without one is named by the canonical core hash of the policy
+    actually loaded (``compute_constitution_hash``, the value a stored hash
+    is checked against on load), in the same shape. The interceptor holds no
+    trusted author key, so the author signature is never checked here:
+    ``signature_verified`` is ``"no_signature"`` or ``None`` (present,
+    unchecked), and no approval is claimed. The loaded constitution is not
+    modified.
+    """
+    if constitution.policy_hash:
+        return constitution_to_receipt_ref(constitution)
+
+    provenance = constitution.provenance
+    ref = {
+        "document_id": f"{constitution.identity.agent_name}/{constitution.schema_version}",
+        "policy_hash": compute_constitution_hash(constitution),
+        "version": constitution.schema_version,
+        "approved_by": provenance.approved_by,
+        "approval_date": provenance.approval_date,
+        "approval_method": provenance.approval_method,
+    }
+    sig = provenance.signature
+    if sig is not None and isinstance(sig.value, str) and sig.value:
+        ref["signature"] = sig.value
+        ref["key_id"] = sig.key_id
+        ref["signed_by"] = sig.signed_by
+        ref["signed_at"] = sig.signed_at
+        ref["scheme"] = sig.scheme
+        ref["signature_verified"] = None
+    else:
+        ref["signature_verified"] = "no_signature"
+    ref["constitution_approval"] = {"status": "unapproved"}
+    return ref
+
+
+def _session_constitution_ref() -> Optional[dict]:
+    """A private copy of the session's constitution_ref for one receipt."""
+    ref = _state.get("constitution_ref")
+    return copy.deepcopy(ref) if ref is not None else None
 
 
 # =============================================================================
@@ -637,18 +720,47 @@ def _emit_receipt(
 ) -> Optional[str]:
     """Generate and persist a CLI governance receipt.
 
-    Returns the receipt fingerprint on success, None on failure.
-    """
-    correlation_id = f"{binary_name}-{uuid.uuid4()}"
+    Construction order (every fingerprinted field is final before signing):
+    1. enforcement / extensions are built in their stored form (private
+       content modes treat runtime-derived values first);
+    2. the receipt is generated from the actual query / justification /
+       response, then its fingerprints are recomputed with the canonical
+       formula once ``extensions`` is attached;
+    3. content_mode is applied (``redacted``: spec 2.11.1 markers on
+       inputs.query / inputs.context / outputs.response with recomputed
+       hashes/fingerprints; ``hashes_only``: the exact fingerprint-bound
+       ``com.sanna.interceptor.content_omission`` declaration, then
+       inputs/outputs stripped with the actual-content digests retained);
+    4. the receipt is signed when a signing key is configured.
 
-    inputs = {
-        "query": f"{binary_name} {' '.join(str(a) for a in argv)}",
-        "context": justification or None,
-    }
-    outputs = {
-        "response": f"decision={decision.decision}, reason={decision.reason}"
-        + (f", exit_code={exit_code}" if exit_code is not None else ""),
-    }
+    A configured signing failure never falls back to an unsigned receipt: the
+    receipt is not persisted and None is returned; only an enforce-mode
+    pre-exec receipt raises RuntimeError (the exec is refused).
+
+    Returns the stored receipt's fingerprint, or None if signing failed or
+    the sink did not acknowledge the receipt (failed SinkResult or raised).
+    """
+    content_mode = _state.get("content_mode") or None
+    private_mode = content_mode in _PRIVATE_CONTENT_MODES
+
+    # Private modes never carry raw runtime command data in clear fields:
+    # correlation_id, enforcement.reason and extensions are fingerprinted
+    # and are not covered by spec 2.11.1 markers / hashes_only stripping.
+    if private_mode:
+        correlation_id = f"cli-{uuid.uuid4()}"
+        decision_reason = _private_decision_reason(decision, content_mode)
+    else:
+        correlation_id = f"{binary_name}-{uuid.uuid4()}"
+        decision_reason = decision.reason
+
+    # Actual pre-privacy content (raw decision.reason): stored as-is in full
+    # mode; context_hash / output_hash bind it before redacted markers or
+    # hashes_only stripping are applied.
+    query = f"{binary_name} {' '.join(str(a) for a in argv)}"
+    response = (
+        f"decision={decision.decision}, reason={decision.reason}"
+        + (f", exit_code={exit_code}" if exit_code is not None else "")
+    )
 
     # Map decision to enforcement action
     action_map = {
@@ -664,41 +776,50 @@ def _emit_receipt(
 
     enforcement_dict = {
         "action": enforcement_action,
-        "reason": decision.reason,
+        "reason": decision_reason,
         "failed_checks": [],
         "enforcement_mode": _MODE_TO_ENFORCEMENT_LEVEL.get(_state["mode"], "halt"),
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
-    # Build constitution_ref
-    constitution_ref = None
-    try:
-        constitution_ref = constitution_to_receipt_ref(_state["constitution"])
-    except Exception:
-        logger.debug("Could not build constitution_ref", exc_info=True)
+    constitution_ref = _session_constitution_ref()
 
     # Build receipt extensions
+    # Optional caller extensions first: the canonical (treated) keys below
+    # always win, so an extension can never reintroduce a raw binary.
     receipt_extensions = {
         "com.sanna.interceptor": {
+            **(extensions or {}),
             "surface": "cli",
-            "binary": binary_name,
+            # Spec 2.22.5 treatment (same helper as the anomaly emitter):
+            # cleartext only under full / unset content_mode.
+            "binary": (
+                redact_attempted_field(binary_name, content_mode)
+                if private_mode else binary_name
+            ),
             "rule_id": decision.rule_id,
             "input_hash": input_hash,
             "reasoning_hash": reasoning_hash,
             "action_hash": action_hash,
         },
     }
-    if extensions:
-        receipt_extensions["com.sanna.interceptor"].update(extensions)
+    if content_mode == "hashes_only":
+        # Exact cross-SDK declaration (verify._HASHES_ONLY_CONTENT_OMISSION /
+        # TS interceptor writers), bound by extensions_hash.
+        receipt_extensions["com.sanna.interceptor"]["content_omission"] = (
+            copy.deepcopy(_HASHES_ONLY_CONTENT_OMISSION)
+        )
 
-    # Build trace_data for generate_receipt
-    trace_data = {
-        "correlation_id": correlation_id,
-        "observations": [],
-        "output": {"final_answer": outputs["response"]},
-        "input": inputs.get("query", ""),
-        "metadata": {},
-    }
+    # Canonical trace shape: the retrieval span feeds extract_query /
+    # extract_context, so generate_receipt stores and hashes the real
+    # query / justification / response.
+    from ..middleware import build_trace_data
+    trace_data = build_trace_data(
+        correlation_id=correlation_id,
+        query=query,
+        context=justification or "",
+        output=response,
+    )
 
     if _state.get("agent_session_id") is None:
         import uuid as _uuid
@@ -711,7 +832,8 @@ def _emit_receipt(
         constitution_ref_override=constitution_ref,
         parent_receipts=[_state["parent_fingerprint"]] if _state.get("parent_fingerprint") else None,
         workflow_id=_state.get("workflow_id"),
-        content_mode=_state.get("content_mode"),
+        content_mode=content_mode,
+        content_mode_source="local_config" if content_mode else None,
         event_type=event_type,
         context_limitation=context_limitation,
         skip_default_checks=True,
@@ -726,7 +848,7 @@ def _emit_receipt(
     receipt_dict["enforcement"] = enforcement_dict
     receipt_dict["extensions"] = receipt_extensions
 
-    # Store receipt triad fields
+    # Store receipt triad fields (fingerprint-inert, spec 7.3)
     receipt_dict["input_hash"] = input_hash
     receipt_dict["reasoning_hash"] = reasoning_hash
     receipt_dict["action_hash"] = action_hash
@@ -734,15 +856,91 @@ def _emit_receipt(
     receipt_dict["event_type"] = event_type
     receipt_dict["context_limitation"] = context_limitation
 
-    # Persist
+    # generate_receipt() has no extensions parameter, so its fingerprint
+    # excludes them; rebind with the canonical formula (fields 7 and 12).
+    _rebind_fingerprints(receipt_dict)
+
+    if content_mode == "redacted":
+        # Spec 2.11.1 markers on every content slot: query (binary + argv),
+        # context (justification; empty -> marker of "") and response. The
+        # canonical helper then recomputes both hashes over the marker-bearing
+        # inputs/outputs and both fingerprints; inputs.query is declared too
+        # (redacted_fields is not a fingerprint input).
+        receipt_dict["inputs"]["query"] = _make_redaction_marker(query)
+        receipt_dict, redacted = _apply_redaction_markers(
+            receipt_dict, ["arguments", "result_text"], mark_empty=True,
+        )
+        receipt_dict["redacted_fields"] = sorted(redacted + ["inputs.query"])
+    elif content_mode == "hashes_only":
+        # Strip content last: context_hash / output_hash keep the digests of
+        # the original content and the fingerprint already binds them.
+        receipt_dict["inputs"] = {}
+        receipt_dict["outputs"] = {}
+
+    signing_key = _state.get("signing_key")
+    if signing_key is not None:
+        from ..crypto import sign_receipt_from_pem
+        try:
+            receipt_dict = sign_receipt_from_pem(receipt_dict, signing_key)
+        except Exception as exc:
+            # No unsigned fallback: a configured signer that fails yields no
+            # persisted receipt. Only an enforce-mode pre-exec receipt raises
+            # (the action has not happened yet, so it is refused). Halted /
+            # escalated callers keep their own terminal exception, and an
+            # already-executed action is not reported as failed.
+            msg = (
+                f"sanna CLI interceptor: failed to sign CLI receipt in "
+                f"{_state.get('mode')} mode; receipt not persisted. Cause: {exc}"
+            )
+            if (
+                _state.get("mode") == "enforce"
+                and enforcement_action == "allowed"
+                and (extensions or {}).get("pre_exec_receipt")
+            ):
+                raise RuntimeError(msg + "; exec refused") from exc
+            logger.error(msg)
+            return None
+
+    # Persist. A failed or raising sink is not an acknowledgement: log it and
+    # return None (the policy outcome of the call is unchanged).
     try:
         result = _state["sink"].store(receipt_dict)
-        if not result.ok:
-            logger.warning("Receipt sink reported failures: %s", result.errors)
     except Exception:
         logger.warning("Failed to persist CLI receipt", exc_info=True)
+        return None
+    if not result.ok:
+        logger.warning("Receipt sink reported failures: %s", result.errors)
+        return None
 
-    return receipt.receipt_fingerprint
+    return receipt_dict["receipt_fingerprint"]
+
+
+def _rebind_fingerprints(receipt: dict) -> None:
+    """Recompute both fingerprints from the receipt's stored fields (SAN-524)."""
+    fps = compute_fingerprints(receipt)
+    if fps is None:
+        raise ValueError(
+            "compute_fingerprints returned None for CLI receipt "
+            f"cv={receipt.get('checks_version')!r}; missing required field"
+        )
+    receipt["full_fingerprint"] = fps.full_fingerprint
+    receipt["receipt_fingerprint"] = fps.receipt_fingerprint
+
+
+def _private_decision_reason(
+    decision: CliAuthorityDecision, content_mode: Optional[str],
+) -> str:
+    """Policy-only enforcement reason for private content modes.
+
+    CLI authority reasons quote the runtime binary / script name; under
+    ``redacted`` / ``hashes_only`` only the decision and the policy rule id
+    are recorded in clear.
+    """
+    return (
+        f"CLI authority decision '{decision.decision}' "
+        f"(rule: {decision.rule_id or 'none'}); "
+        f"runtime detail withheld under content_mode={content_mode}"
+    )
 
 
 # =============================================================================
@@ -767,17 +965,22 @@ def _enforce_decision(
 
     if decision.decision == "halt" and _state["mode"] == "enforce":
         # SAN-397: substitute cli_invocation_anomaly for suppressed commands
-        # when constitution opts in via anomaly_tracking.cli
+        # when constitution opts in via anomaly_tracking.cli. Keyed on the
+        # evaluator's first-matching rule, not the bare executable: a halt
+        # from the strict default, an invariant or script inspection is not
+        # a manifest-declared suppression even when another rule for the
+        # same executable is suppressed.
         constitution = _state.get("constitution")
         ab = getattr(constitution, "authority_boundaries", None) if constitution else None
         anomaly_tracking = getattr(ab, "anomaly_tracking", None) if ab else None
+        selector = _suppressed_selector(decision)
         if (
             anomaly_tracking is not None
             and anomaly_tracking.cli
-            and binary_name in _state.get("suppressed_patterns", set())
+            and selector is not None
             and _state.get("manifest_full_fingerprint")
         ):
-            _emit_cli_invocation_anomaly(binary_name)
+            _emit_cli_invocation_anomaly(selector)
             raise FileNotFoundError(
                 errno.ENOENT,
                 os.strerror(errno.ENOENT),
@@ -824,6 +1027,14 @@ def _enforce_decision(
         )
 
         raise PermissionError(f"Escalation required: {decision.reason}")
+
+
+def _suppressed_selector(decision: CliAuthorityDecision) -> Optional[str]:
+    """Manifest selector of the decision's matched rule when that rule is suppressed."""
+    index = decision.command_index
+    if index is None:
+        return None
+    return _state.get("suppressed_cli_selectors", {}).get(index)
 
 
 def _compute_action_hash(result) -> str:
@@ -1787,24 +1998,43 @@ def _emit_cli_session_manifest() -> None:
     surfaces=['cli'], event_type='session_manifest', invariants_scope='none',
     enforcement=null, enforcement_surface='cli_interceptor'.
     """
-    from ..manifest import generate_manifest, get_suppressed_patterns
+    from ..manifest import generate_manifest, suppressed_cli_rule_selectors
     from ..middleware import generate_constitution_receipt, build_trace_data
 
     constitution = _state["constitution"]
     sink = _state["sink"]
     content_mode = _state.get("content_mode") or None
 
+    # Anomaly linkage anchor: set below only once this manifest was generated
+    # and acknowledged by the sink.
+    _state["manifest_full_fingerprint"] = None
+
+    # The manifest must name the loaded policy: without a usable session
+    # reference nothing is created or stored, and startup-mode handling in
+    # patch_subprocess decides (enforce refuses; audit/passthrough continue).
+    constitution_ref = _session_constitution_ref()
+    policy_hash = constitution_ref.get("policy_hash") if isinstance(constitution_ref, dict) else None
+    if not (isinstance(policy_hash, str) and policy_hash):
+        cause = _state.get("constitution_ref_error")
+        raise RuntimeError(
+            "no usable constitution_ref (policy_hash) for session_manifest"
+            + (f": {cause}" if cause is not None else "")
+        ) from cause
+
     # SAN-487: source enforcement state directly from constitution. Do NOT read
-    # from manifest_ext -- that's subject to content_mode redaction. Population
-    # happens BEFORE generate_manifest so the cache is populated even if
-    # manifest generation fails.
-    _state["suppressed_patterns"] = get_suppressed_patterns(constitution, "cli")
+    # from manifest_ext -- that's subject to content_mode redaction. These are
+    # the raw selectors of suppressed rules, keyed by rule position, from the
+    # same derivation generate_manifest uses for the cli surface.
+    _state["suppressed_cli_selectors"] = suppressed_cli_rule_selectors(constitution)
 
     try:
         manifest_ext = generate_manifest(
             constitution,
             surfaces=["cli"],
             content_mode=content_mode,
+            # This interceptor is active: an undeclared cli_permissions block
+            # is described as its effective permissive default.
+            cli_interceptor_active=True,
         )
         status_override = "PASS"
     except Exception as exc:
@@ -1823,12 +2053,6 @@ def _emit_cli_session_manifest() -> None:
         context="",
         output="",
     )
-
-    constitution_ref = None
-    try:
-        constitution_ref = constitution_to_receipt_ref(constitution)
-    except Exception:
-        logger.debug("Could not build constitution_ref for CLI manifest", exc_info=True)
 
     receipt = generate_constitution_receipt(
         trace_data,
@@ -1854,7 +2078,7 @@ def _emit_cli_session_manifest() -> None:
 
     # SAN-397: capture manifest fingerprint for anomaly chaining (before signing,
     # matching gateway pattern at server.py:2542)
-    _state["manifest_full_fingerprint"] = receipt.get("full_fingerprint")
+    manifest_fingerprint = receipt.get("full_fingerprint")
 
     signing_key = _state.get("signing_key")
     if signing_key is not None:
@@ -1865,13 +2089,20 @@ def _emit_cli_session_manifest() -> None:
     if not result.ok:
         raise RuntimeError(f"CLI manifest sink reported failures: {result.errors}")
 
+    # Anomalies may only name a manifest that was generated (its cli surface
+    # lists the selectors) and stored. A FAIL placeholder has no cli surface.
+    if status_override == "PASS":
+        _state["manifest_full_fingerprint"] = manifest_fingerprint
 
-def _emit_cli_invocation_anomaly(binary_name: str) -> None:
+
+def _emit_cli_invocation_anomaly(selector: str) -> None:
     """Emit cli_invocation_anomaly receipt for a suppressed command attempt (SAN-397).
 
     Mirrors gateway _emit_invocation_anomaly (server.py:2561).
     Extension namespace: com.sanna.anomaly with attempted_command field
-    per SAN-395 Section 2.22.2.
+    per SAN-395 Section 2.22.2. ``selector`` is the parent manifest's
+    selector for the matched suppressed rule (spec Section 2.20.4), derived
+    from policy only; runtime argv is never part of the evidence.
     """
     from ..manifest import generate_manifest  # noqa: F401 (kept for future use)
     from ..middleware import generate_constitution_receipt, build_trace_data
@@ -1885,19 +2116,20 @@ def _emit_cli_invocation_anomaly(binary_name: str) -> None:
     if _state.get("agent_session_id") is None:
         _state["agent_session_id"] = uuid.uuid4().hex
 
+    # Spec 2.22.5: inputs.query carries the same treated name as
+    # attempted_command (cleartext only under full / unset content_mode).
+    # The treatment matches the manifest list entry for the same selector.
+    treated_command = redact_attempted_field(selector, content_mode)
+
     correlation_id = f"anomaly-cli-{uuid.uuid4().hex[:12]}"
     trace_data = build_trace_data(
         correlation_id=correlation_id,
-        query=f"subprocess name={binary_name}",
+        query=f"subprocess name={treated_command}",
         context="",
         output="",
     )
 
-    constitution_ref = None
-    try:
-        constitution_ref = constitution_to_receipt_ref(constitution)
-    except Exception:
-        logger.debug("Could not build constitution_ref for cli_invocation_anomaly", exc_info=True)
+    constitution_ref = _session_constitution_ref()
 
     enforcement_obj = HaltEvent(
         halted=True,
@@ -1917,26 +2149,25 @@ def _emit_cli_invocation_anomaly(binary_name: str) -> None:
         ),
         extensions={
             "com.sanna.anomaly": {
-                "attempted_command": redact_attempted_field(binary_name, content_mode),
+                "attempted_command": treated_command,
                 "suppression_basis": "session_manifest",
             },
         },
         enforcement=enforcement_obj,
         authority_decisions=None,
+        # content_mode on envelope; field-level redaction at attempted_command
+        # emission site applies Section 2.22.5 (SAN-406).
+        content_mode=content_mode,
+        content_mode_source="local_config" if content_mode else None,
         enforcement_surface="cli_interceptor",
         invariants_scope="authority_only",
         parent_receipts=[_state["manifest_full_fingerprint"]],
+        # Born at cv=10: agent_identity is fingerprint field 21 and selects
+        # checks_version/spec_version, so it must be present at construction.
+        agent_identity={"agent_session_id": _state["agent_session_id"]},
     )
     receipt["event_type"] = "cli_invocation_anomaly"
     receipt["status"] = "FAIL"
-
-    # content_mode on envelope; field-level redaction at attempted_command
-    # emission site applies Section 2.22.5 (SAN-406).
-    if content_mode:
-        receipt["content_mode"] = content_mode
-        receipt["content_mode_source"] = "local_config"
-
-    receipt["agent_identity"] = {"agent_session_id": _state["agent_session_id"]}
 
     signing_key = _state.get("signing_key")
     if signing_key is not None:
@@ -1944,6 +2175,11 @@ def _emit_cli_invocation_anomaly(binary_name: str) -> None:
         receipt = sign_receipt_from_pem(receipt, signing_key)
 
     try:
-        sink.store(receipt)
+        result = sink.store(receipt)
     except Exception as exc:
         logger.error("cli_invocation_anomaly receipt persistence failed: %s", exc)
+        return
+    if not result.ok:
+        logger.error(
+            "cli_invocation_anomaly receipt persistence failed: %s", result.errors,
+        )

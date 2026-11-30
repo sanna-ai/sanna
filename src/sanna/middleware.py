@@ -43,7 +43,9 @@ from .receipt import (
     FinalAnswerProvenance,
 )
 from .fingerprint import compute_fingerprints
-from .hashing import hash_text, hash_obj, EMPTY_HASH
+from .hashing import (
+    hash_text, hash_obj, EMPTY_HASH, ensure_receipt_integers_interoperable,
+)
 from .redaction import RedactionConfig, apply_redaction
 
 logger = logging.getLogger("sanna.middleware")
@@ -787,6 +789,9 @@ def _generate_constitution_receipt(
     if content_mode_source is not None:
         receipt_dict["content_mode_source"] = content_mode_source
 
+    # Every SDK must read the full receipt's numbers exactly (|n| <= 2**53 - 1),
+    # signed or not: checks, extensions, authority sections and all.
+    ensure_receipt_integers_interoperable(receipt_dict)
     return receipt_dict
 
 
@@ -918,6 +923,7 @@ def _generate_no_invariants_receipt(
     if content_mode_source is not None:
         receipt_dict["content_mode_source"] = content_mode_source
 
+    ensure_receipt_integers_interoperable(receipt_dict)
     return receipt_dict
 
 

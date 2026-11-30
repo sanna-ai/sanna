@@ -11,7 +11,7 @@ Exit codes:
   5 = other error
 """
 
-import json
+import hashlib
 import re
 from dataclasses import dataclass, field as _field
 from pathlib import Path
@@ -19,8 +19,22 @@ from typing import Optional
 
 from jsonschema import validate, ValidationError
 
-from .fingerprint import compute_fingerprints
-from .hashing import hash_text, hash_obj, EMPTY_HASH
+from .fingerprint import (
+    compute_fingerprints,
+    checks_trigger_selection_ambiguous,
+    compute_null_trigger_presence_fingerprints,
+)
+from .hashing import (
+    hash_text,
+    hash_obj,
+    hash_receipt_obj,
+    receipt_canonical_json_bytes,
+    receipt_key_orders_diverge,
+    EMPTY_HASH,
+    RECEIPT_PROFILE_CANONICAL,
+    RECEIPT_PROFILE_LEGACY_TS_UTF16,
+    RECEIPT_PROFILES,
+)
 from .utils.safe_json import safe_json_loads, safe_json_load
 
 # Statuses that represent non-evaluated checks (excluded from pass/fail counting)
@@ -59,23 +73,92 @@ class TriadVerification:
     gateway_boundary_consistent: bool = False
     input_recomputed: Optional[str] = None
     input_hash_match: Optional[bool] = None
+    #: Which commitment matched: TRIAD_SHAPE_PROTOCOL or TRIAD_SHAPE_HISTORICAL_TS.
+    input_hash_shape: Optional[str] = None
+    #: Why input_hash / action_hash were not recomputed (None when recomputed).
+    input_recompute_skipped: Optional[str] = None
     context_limitation: str = ""
     errors: list = _field(default_factory=list)
     warnings: list = _field(default_factory=list)
 
 
-def verify_receipt_triad(receipt: dict) -> TriadVerification:
+#: Spec Section 7.2 gateway commitment: {"tool": name, "args": args}.
+TRIAD_SHAPE_PROTOCOL = "protocol"
+#: Commitment written by earlier TypeScript gateways: {"tool_name", "arguments"}.
+TRIAD_SHAPE_HISTORICAL_TS = "historical_ts"
+
+TRIAD_NOT_RECOMPUTED = "GATEWAY_TRIAD_NOT_RECOMPUTED"
+TRIAD_HISTORICAL_TS = "GATEWAY_TRIAD_HISTORICAL_TS_SHAPE"
+
+
+def _gateway_tool_call(receipt: dict, gw_v2: dict) -> tuple:
+    """Tool name and arguments recorded in a gateway receipt.
+
+    Returns ``(tool, args, ts_inputs, skip_reason)``. ``ts_inputs`` is True
+    for the TypeScript gateway layout (``inputs.tool`` / ``inputs.args``);
+    otherwise the Python layout is used (``action.tool`` in the gateway
+    extension, JSON arguments in ``inputs.context``). ``skip_reason`` is a
+    fixed description (never receipt content) when nothing can be recomputed.
+    """
+    inputs = receipt.get("inputs")
+    if not isinstance(inputs, dict):
+        inputs = {}
+
+    if "tool" in inputs or "args" in inputs:
+        tool, args = inputs.get("tool"), inputs.get("args")
+        if isinstance(args, dict) and args.get("__redacted__") is True:
+            return None, None, True, "inputs.args is redacted"
+        if not isinstance(tool, str) or not isinstance(args, dict):
+            return None, None, True, "inputs.tool / inputs.args are not a tool name and argument object"
+        return tool, args, True, None
+
+    action = gw_v2.get("action")
+    tool = action.get("tool") if isinstance(action, dict) else None
+    if not isinstance(tool, str) or not tool or "context" not in inputs:
+        return None, None, False, "the tool call is not recorded in the receipt (e.g. hashes_only)"
+    context = inputs["context"]
+    if not isinstance(context, str):
+        return None, None, False, "inputs.context is redacted"
+    if "[TRUNCATED" in context or "[REDACTED" in context:
+        return None, None, False, "stored arguments are truncated or redacted"
+    if context == "":
+        return tool, {}, False, None  # the Python gateway stores "" for no arguments
+    try:
+        args = safe_json_loads(context)
+    except ValueError:
+        return None, None, False, "inputs.context is not valid JSON"
+    if not isinstance(args, dict):
+        return None, None, False, "inputs.context is not a JSON object"
+    return tool, args, False, None
+
+
+def _triad_digest(obj: dict, profile: str) -> str:
+    from .gateway.receipt_v2 import _coerce_floats_for_hashing
+    return hashlib.sha256(
+        receipt_canonical_json_bytes(_coerce_floats_for_hashing(obj), profile),
+    ).hexdigest()
+
+
+def verify_receipt_triad(receipt: dict, profile: Optional[str] = None) -> TriadVerification:
     """Re-compute and verify Receipt Triad hashes from receipt content.
 
     Checks performed:
 
-    1. **Format** — all three hashes have ``sha256:`` prefix + 64 hex chars.
+    1. **Format** — all three hashes are bare 64-char lowercase hex.
     2. **Gateway boundary** — ``input_hash == action_hash`` when
        ``context_limitation`` is ``"gateway_boundary"`` (the gateway can
        only observe what it forwarded, not downstream execution).
-    3. **Input hash re-computation** — if the original tool name and
-       arguments are recoverable from the receipt extensions and
-       ``inputs.context``, re-compute the input hash and compare.
+    3. **Input/action re-computation** (spec Section 7.2) — when the tool
+       name and arguments are in the receipt (TypeScript ``inputs.tool`` /
+       ``inputs.args``, or Python ``action.tool`` + ``inputs.context``), the
+       stored ``input_hash`` must equal SHA-256 of ``{"tool", "args"}``
+       (``_justification`` removed). For the TypeScript layout only, the
+       historical TypeScript commitment over ``{"tool_name", "arguments"}``
+       is also accepted and reported with a warning. Both are encoded under
+       ``profile`` -- the one canonicalization profile governing the
+       receipt (selected as in :func:`verify_receipt` when omitted).
+       Receipts without that material (hashes_only, redacted, truncated)
+       are reported as not recomputed, never as matching.
 
     The reasoning hash cannot be re-computed because the justification
     is hashed and stripped before storage.  Only format validation is
@@ -83,6 +166,7 @@ def verify_receipt_triad(receipt: dict) -> TriadVerification:
 
     Args:
         receipt: A Sanna receipt dict.
+        profile: Receipt canonicalization profile.
 
     Returns:
         A ``TriadVerification`` with match results and any errors.
@@ -130,57 +214,55 @@ def verify_receipt_triad(receipt: dict) -> TriadVerification:
                 "(at gateway boundary these must be equal)"
             )
 
-    # 3. Input hash re-computation (best-effort)
-    action_record = gw_v2.get("action") or {}
-    tool_name = action_record.get("tool")
-    context_raw = (receipt.get("inputs") or {}).get("context", "")
-
-    if tool_name and context_raw:
-        # Check for truncation markers
-        truncated = (
-            "[TRUNCATED" in context_raw
-            or "[REDACTED" in context_raw
+    # 3. Input / action hash re-computation (spec Section 7.2)
+    tool, args, ts_inputs, skip_reason = _gateway_tool_call(receipt, gw_v2)
+    if skip_reason is not None:
+        result.input_recompute_skipped = skip_reason
+        result.warnings.append(
+            f"{TRIAD_NOT_RECOMPUTED}: input_hash/action_hash were not "
+            f"independently recomputed: {skip_reason}"
         )
-        if truncated:
-            result.warnings.append(
-                "Cannot re-compute input_hash: stored arguments "
-                "are truncated or redacted"
-            )
-        else:
-            try:
-                args = safe_json_loads(context_raw)
-                if isinstance(args, dict):
-                    args_clean = {
-                        k: v for k, v in args.items()
-                        if k != "_justification"
-                    }
-                    from .gateway.receipt_v2 import (
-                        _canonical_json_for_triad,
-                        _sha256_prefixed,
-                    )
-                    input_obj = {"tool": tool_name, "args": args_clean}
-                    canonical = _canonical_json_for_triad(input_obj)
-                    result.input_recomputed = _sha256_prefixed(
-                        canonical.encode("utf-8"),
-                    )
-                    result.input_hash_match = (
-                        result.input_recomputed == input_hash
-                    )
-                    if not result.input_hash_match:
-                        result.errors.append(
-                            f"input_hash mismatch: stored {input_hash}, "
-                            f"recomputed {result.input_recomputed}"
-                        )
-            except (json.JSONDecodeError, TypeError):
-                result.warnings.append(
-                    "Cannot re-compute input_hash: inputs.context "
-                    "is not valid JSON"
-                )
-            except ImportError:
-                result.warnings.append(
-                    "Cannot re-compute input_hash: gateway module "
-                    "not available"
-                )
+        return result
+
+    if profile is None:
+        profile = (
+            select_receipt_profile(receipt)
+            if receipt_key_orders_diverge(receipt)
+            else RECEIPT_PROFILE_CANONICAL
+        )
+    args_clean = {k: v for k, v in args.items() if k != "_justification"}
+    try:
+        result.input_recomputed = _triad_digest(
+            {"tool": tool, "args": args_clean}, profile,
+        )
+        historical = (
+            _triad_digest({"tool_name": tool, "arguments": args}, profile)
+            if ts_inputs else None
+        )
+    except (TypeError, ValueError):
+        result.input_recompute_skipped = "arguments cannot be canonicalized"
+        result.warnings.append(
+            f"{TRIAD_NOT_RECOMPUTED}: input_hash/action_hash were not "
+            f"independently recomputed: arguments cannot be canonicalized"
+        )
+        return result
+
+    if input_hash == result.input_recomputed:
+        result.input_hash_shape = TRIAD_SHAPE_PROTOCOL
+    elif historical is not None and input_hash == historical:
+        result.input_hash_shape = TRIAD_SHAPE_HISTORICAL_TS
+        result.warnings.append(
+            f"{TRIAD_HISTORICAL_TS}: input_hash/action_hash match the "
+            "historical TypeScript gateway commitment over "
+            "{tool_name, arguments}, recomputed from inputs.tool/inputs.args; "
+            "spec Section 7.2 receipts commit to {tool, args}"
+        )
+    result.input_hash_match = result.input_hash_shape is not None
+    if not result.input_hash_match:
+        result.errors.append(
+            f"input_hash mismatch: stored {input_hash}, "
+            f"recomputed {result.input_recomputed}"
+        )
 
     return result
 
@@ -259,26 +341,126 @@ def verify_schema(receipt: dict, schema: dict | None) -> list:
     return errors
 
 
-def verify_fingerprint(receipt: dict) -> tuple:
+#: Warning attached when a receipt's evidence holds under the historic
+#: TypeScript JCS property order rather than Sanna Canonical JSON.
+LEGACY_TS_UTF16_PROFILE_WARNING = (
+    "LEGACY_TS_UTF16_CANONICALIZATION: receipt evidence is checked under the "
+    "historic TypeScript JCS property order (UTF-16 code units), which differs "
+    "from Sanna Canonical JSON (UTF-8 byte order) for this receipt's property "
+    "names. Content hashes, short/full fingerprints and (when a key is "
+    "supplied) the Ed25519 signature are all checked under that one profile."
+)
+
+
+def _receipt_integrity_holds(receipt: dict, profile: str) -> bool:
+    """Content hashes and short/full fingerprint all hold under ``profile``."""
+    try:
+        content_errors, _ = verify_content_hashes(receipt, profile=profile)
+        if content_errors:
+            return False
+        matches, _, _ = verify_fingerprint(receipt, profile=profile)
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return bool(matches)
+
+
+def select_receipt_profile(receipt: dict, public_key=None) -> str:
+    """Select the single canonicalization profile governing a receipt.
+
+    Every content hash, both fingerprints and the Ed25519 signature of a
+    receipt are verified under the profile returned here; outcomes are never
+    combined across profiles. Receipts whose objects order property names
+    identically under both profiles (all ordinary receipts) take the
+    canonical profile without further work. Otherwise, in order:
+
+    1. a profile under which content hashes, fingerprints and (if
+       ``public_key``, a loaded Ed25519 key, is given) the signature all hold,
+       canonical first;
+    2. with a key, a profile under which the signature verifies, so integrity
+       failures are reported against what the key actually signed;
+    3. a profile under which content hashes and fingerprints hold, so a
+       signature failure is reported against intact content;
+    4. the canonical profile.
+
+    The choice relies only on recomputed evidence, never on issuer, SDK or
+    ordering labels carried by the receipt.
+    """
+    if not receipt_key_orders_diverge(receipt):
+        return RECEIPT_PROFILE_CANONICAL
+
+    integrity: dict = {}
+    signed: dict = {}
+    for profile in RECEIPT_PROFILES:
+        integrity[profile] = _receipt_integrity_holds(receipt, profile)
+        if public_key is None:
+            if integrity[profile]:
+                return profile
+            continue
+        from .crypto import _verify_receipt_with_key
+        signed[profile] = _verify_receipt_with_key(receipt, public_key, profile)
+        if integrity[profile] and signed[profile]:
+            return profile
+    for outcomes in (signed, integrity):
+        for profile in RECEIPT_PROFILES:
+            if outcomes.get(profile):
+                return profile
+    return RECEIPT_PROFILE_CANONICAL
+
+
+def _load_receipt_public_key(public_key_path, public_key_pem):
+    """Load the caller's receipt key (path or PEM); ``None`` if neither given."""
+    from .crypto import load_public_key, load_public_key_from_pem
+    if public_key_path is not None:
+        return load_public_key(public_key_path)
+    if public_key_pem is not None:
+        return load_public_key_from_pem(public_key_pem)
+    return None
+
+
+def _selection_public_key(receipt: dict, public_key_path, public_key_pem):
+    """Key for profile selection: only for a signed receipt and a loadable key.
+
+    An unloadable key selects as if absent; the signature step then surfaces
+    the key error exactly as before.
+    """
+    sig_block = receipt.get("receipt_signature")
+    if not (isinstance(sig_block, dict) and sig_block.get("signature")):
+        return None
+    try:
+        return _load_receipt_public_key(public_key_path, public_key_pem)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def verify_fingerprint(receipt: dict, profile: Optional[str] = None) -> tuple:
     """
     Verify receipt_fingerprint matches recomputed value.
 
     Supports both v0.13.0 (unified 12-field formula) and legacy
     (variable-length) fingerprint formats.
 
+    ``profile`` fixes the receipt canonicalization profile. When omitted the
+    profile is chosen by :func:`select_receipt_profile` (canonical for every
+    receipt whose property-name order is profile-independent).
+
     Returns (matches, computed, expected)
     """
+    if profile is None:
+        profile = select_receipt_profile(receipt)
+
     # Detect v0.13.0 format — use spec_version or full_fingerprint as indicators
     # (correlation_id alone is not sufficient since legacy receipts may also use it)
     is_v013 = "spec_version" in receipt or "full_fingerprint" in receipt
 
     if is_v013:
-        return _verify_fingerprint_v013(receipt)
+        return _verify_fingerprint_v013(receipt, profile)
     else:
-        return _verify_fingerprint_legacy(receipt)
+        return _verify_fingerprint_legacy(receipt, profile)
 
 
-def _verify_fingerprint_v013(receipt: dict) -> tuple:
+def _verify_fingerprint_v013(
+    receipt: dict, profile: str = RECEIPT_PROFILE_CANONICAL,
+) -> tuple:
     """Unified v1.0.0+ fingerprint verification.
 
     Delegates to compute_fingerprints in sanna.fingerprint for the
@@ -286,19 +468,39 @@ def _verify_fingerprint_v013(receipt: dict) -> tuple:
     computed against the receipt's claimed values and returning the
     (matches, computed, expected) tuple.
     """
-    result = compute_fingerprints(receipt)
+    result = compute_fingerprints(receipt, profile)
     if result is None:
         return (False, "", "")
     expected_short = receipt.get("receipt_fingerprint", "")
     expected_full = receipt.get("full_fingerprint", "")
+    if checks_trigger_selection_ambiguous(receipt):
+        # Spec §4.3.1: every triggered_by is null or omitted and at least one
+        # is an explicit null. Either supported selection rule may have been
+        # used; the full fingerprint is REQUIRED and BOTH fingerprints must
+        # match one rule's pair under this single profile.
+        presence = compute_null_trigger_presence_fingerprints(receipt, profile)
+        if expected_full:
+            for pair in (result, presence):
+                if (
+                    pair is not None
+                    and pair.receipt_fingerprint == expected_short
+                    and pair.full_fingerprint == expected_full
+                ):
+                    return (True, pair.receipt_fingerprint, expected_short)
+        return (False, result.receipt_fingerprint, expected_short)
     matches = result.receipt_fingerprint == expected_short
     if expected_full and result.full_fingerprint != expected_full:
         matches = False
     return (matches, result.receipt_fingerprint, expected_short)
 
 
-def _verify_fingerprint_legacy(receipt: dict) -> tuple:
+def _verify_fingerprint_legacy(
+    receipt: dict, profile: str = RECEIPT_PROFILE_CANONICAL,
+) -> tuple:
     """Legacy fingerprint verification (variable-length formula)."""
+    def hash_obj(obj, truncate: int = 64) -> str:
+        return hash_receipt_obj(obj, truncate, profile)
+
     correlation_id = receipt.get("correlation_id", "")
     context_hash = receipt.get("context_hash", "")
     output_hash = receipt.get("output_hash", "")
@@ -515,19 +717,27 @@ def verify_hash_format(receipt: dict) -> list:
     return errors
 
 
-def _is_redaction_marker(value: object) -> bool:
-    """Return ``True`` if *value* is a well-formed redaction marker dict.
+_REDACTION_MARKER_KEYS = frozenset({"__redacted__", "original_hash"})
 
-    A valid marker has the shape::
+
+def _is_redaction_marker(value: object) -> bool:
+    """Return ``True`` if *value* is an exact spec section 2.11.1 marker dict.
+
+    A valid marker has exactly the two spec fields (schema ``RedactionMarker``
+    is ``additionalProperties: false``)::
 
         {"__redacted__": True, "original_hash": "<64-hex-sha256>"}
+
+    Extra keys make it a malformed marker, never a redaction.
     """
     if not isinstance(value, dict):
+        return False
+    if set(value.keys()) != _REDACTION_MARKER_KEYS:
         return False
     if value.get("__redacted__") is not True:
         return False
     oh = value.get("original_hash", "")
-    return bool(re.match(r"^[a-f0-9]{64}$", oh))
+    return isinstance(oh, str) and re.fullmatch(r"[a-f0-9]{64}", oh) is not None
 
 
 def _collect_redacted_fields(inputs: dict, outputs: dict) -> list[str]:
@@ -540,6 +750,70 @@ def _collect_redacted_fields(inputs: dict, outputs: dict) -> list[str]:
     if _is_redaction_marker((outputs or {}).get("response")):
         paths.append("outputs.response")
     return paths
+
+
+# Known receipt slots that may carry a spec section 2.11.1 marker. The first two
+# are the canonical (Python emitter) slots; the next two are the TypeScript
+# gateway slots; inputs.query is a schema-declared marker slot (receipt.schema.json
+# inputs.query oneOf RedactionMarker). Order is the deterministic error-reporting
+# order.
+_CANONICAL_REDACTION_SLOTS: tuple[str, ...] = ("inputs.context", "outputs.response")
+_GATEWAY_REDACTION_SLOTS: tuple[str, ...] = _CANONICAL_REDACTION_SLOTS + (
+    "inputs.args",
+    "outputs.content",
+    "inputs.query",
+)
+
+_MARKER_MALFORMED_DETAIL = (
+    "malformed (expected exactly {__redacted__: true, original_hash: "
+    "<64-char lowercase hex>}; missing/invalid original_hash or extra keys)"
+)
+
+
+def _is_protected_name_event_without_call_content(receipt: dict) -> bool:
+    """Name-treated event (spec 2.14 / 2.22.5) that carries no call content.
+
+    ``session_manifest`` and ``*_invocation_anomaly`` receipts protect names
+    inside ``extensions`` (validated by ``verify_manifest``), not with spec
+    section 2.11.1 call-content markers. Under ``content_mode='redacted'`` they
+    need no call marker ONLY when their ``inputs`` / ``outputs`` carry nothing
+    but the documented query (shared rule:
+    ``verify_manifest.protected_event_retained_paths``):
+
+    - ``session_manifest``: query absent/empty, the literal
+      ``"session_manifest"`` or an exact marker;
+    - anomalies: query absent/empty, an exact marker, or the treated
+      ``<prefix><treated name>`` form (``verify_manifest.anomaly_query_is_treated``);
+    - every other ``inputs`` / ``outputs`` value is ``None``, ``""`` or an
+      exact spec section 2.11.1 marker.
+
+    Raw call content (e.g. stringified arguments) keeps the ordinary
+    call-marker requirement (and is also rejected by ``verify_manifest``).
+    """
+    event_type = receipt.get("event_type")
+    if event_type not in _NON_CALL_EVENT_TYPES:
+        return False
+    if not isinstance(receipt.get("inputs"), dict) or not isinstance(receipt.get("outputs"), dict):
+        return False
+    from .verify_manifest import anomaly_query_is_treated, protected_event_retained_paths
+    if protected_event_retained_paths(receipt):
+        return False
+    return anomaly_query_is_treated(receipt)
+
+
+def _declared_redacted_fields(receipt: dict) -> frozenset[str] | None:
+    """Return the ``redacted_fields`` declaration, or ``None`` if absent/malformed.
+
+    ``None`` selects the historical canonical-slot rule. Malformed metadata
+    (not a list, or a non-string entry) is rejected by schema validation in
+    ``verify_receipt``; here it simply cannot establish redaction.
+    """
+    declared = receipt.get("redacted_fields")
+    if not isinstance(declared, list):
+        return None
+    if not all(isinstance(p, str) for p in declared):
+        return None
+    return frozenset(declared)
 
 
 def _check_gateway_redaction_markers_correct(receipt: dict) -> list[str]:
@@ -561,10 +835,30 @@ def _check_gateway_redaction_markers_correct(receipt: dict) -> list[str]:
        marker. Claim/state mismatch the other direction (markers present without
        a corresponding metadata claim).
 
-    Scope note: only ``inputs.context`` and ``outputs.response`` are checked. This
-    matches the emission-side scope of ``sanna.redaction._apply_redaction_markers``
-    which only writes markers to those two fields. If future spec changes extend
-    the redactable-field set, this function must be updated in lockstep. The
+    Markers must be exact: the two spec fields and nothing else.
+
+    Scope note: when ``redacted_fields`` is absent or malformed, only
+    ``inputs.context`` and ``outputs.response`` are checked (the historical
+    rule above, matching ``sanna.redaction._apply_redaction_markers``).
+    Name-treated events (``session_manifest`` / ``*_invocation_anomaly``) that
+    carry no call content are exempt from rule 1: their names are protected in
+    extensions and validated by ``verify_manifest``
+    (``_is_protected_name_event_without_call_content``).
+
+    When ``redacted_fields`` is a list of strings it is a declaration that must
+    be truthful against the known slots ``inputs.context``,
+    ``outputs.response``, ``inputs.args``, ``outputs.content`` (the TypeScript
+    gateway slots) and ``inputs.query`` (schema-declared marker slot):
+
+    - ``content_mode='redacted'``: every declared path must be a known slot
+      holding a valid marker, and at least one known slot must be declared.
+      Unknown paths never establish redaction and are rejected. Undeclared
+      slots are not inspected: a selective redaction leaves an unselected
+      slot raw, even if its ordinary payload resembles a marker.
+    - ``content_mode='full'``: a non-empty declaration is a claim/state mismatch.
+
+    If future spec changes extend the redactable-field set, this function must
+    be updated in lockstep. The
     parallel SAN-406 helper at ``verify_manifest._check_redaction_markers_correct``
     handles a different scope (com.sanna.manifest / com.sanna.anomaly redaction,
     spec sections 2.14 and 2.22.5); the two functions are complementary.
@@ -578,8 +872,12 @@ def _check_gateway_redaction_markers_correct(receipt: dict) -> list[str]:
     """
     errors: list[str] = []
     content_mode = receipt.get("content_mode")
-    inputs = receipt.get("inputs") or {}
-    outputs = receipt.get("outputs") or {}
+    inputs = receipt.get("inputs")
+    outputs = receipt.get("outputs")
+    if not isinstance(inputs, dict):
+        inputs = {}
+    if not isinstance(outputs, dict):
+        outputs = {}
     ctx = inputs.get("context")
     resp = outputs.get("response")
 
@@ -591,8 +889,51 @@ def _check_gateway_redaction_markers_correct(receipt: dict) -> list[str]:
     ctx_is_valid_marker = ctx_is_marker_attempt and _is_redaction_marker(ctx)
     resp_is_valid_marker = resp_is_marker_attempt and _is_redaction_marker(resp)
 
-    if content_mode == "redacted":
-        if not (ctx_is_valid_marker or resp_is_valid_marker):
+    declared = (
+        _declared_redacted_fields(receipt)
+        if content_mode in ("redacted", "full")
+        else None
+    )
+
+    if content_mode == "redacted" and declared is not None:
+        known = set(_GATEWAY_REDACTION_SLOTS)
+        unknown = sorted(declared - known)
+        if unknown:
+            errors.append(
+                "REDACTION_CLAIM_WITHOUT_MARKER: redacted_fields declares "
+                f"unsupported path(s) {unknown}; only "
+                f"{', '.join(_GATEWAY_REDACTION_SLOTS)} can carry spec section "
+                "2.11.1 markers"
+            )
+        if not (declared & known):
+            errors.append(
+                "REDACTION_CLAIM_WITHOUT_MARKER: content_mode='redacted' is "
+                "claimed but redacted_fields declares no known slot containing "
+                "a valid spec section 2.11.1 marker"
+            )
+        # Only declared slots are inspected: a selective redaction leaves an
+        # unselected slot raw, even if its payload happens to look like a marker.
+        for path in _GATEWAY_REDACTION_SLOTS:
+            if path not in declared:
+                continue
+            section, key = path.split(".")
+            value = (inputs if section == "inputs" else outputs).get(key)
+            if not _is_marker_attempt(value):
+                errors.append(
+                    f"REDACTION_CLAIM_WITHOUT_MARKER: redacted_fields declares "
+                    f"{path} but it does not contain a spec section 2.11.1 marker"
+                )
+            elif not _is_redaction_marker(value):
+                errors.append(
+                    f"REDACTION_CLAIM_WITHOUT_MARKER: {path} marker is "
+                    f"{_MARKER_MALFORMED_DETAIL}"
+                )
+    elif content_mode == "redacted":
+        # Name-treated events (manifest / anomaly) with no call content protect
+        # names in extensions, not with call markers (validated by verify_manifest).
+        if not (ctx_is_valid_marker or resp_is_valid_marker) and not (
+            _is_protected_name_event_without_call_content(receipt)
+        ):
             errors.append(
                 "REDACTION_CLAIM_WITHOUT_MARKER: content_mode='redacted' is "
                 "claimed but neither inputs.context nor outputs.response contains "
@@ -601,14 +942,12 @@ def _check_gateway_redaction_markers_correct(receipt: dict) -> list[str]:
         if ctx_is_marker_attempt and not ctx_is_valid_marker:
             errors.append(
                 "REDACTION_CLAIM_WITHOUT_MARKER: inputs.context marker is "
-                "malformed (missing or invalid original_hash; expected 64-char "
-                "lowercase hex)"
+                f"{_MARKER_MALFORMED_DETAIL}"
             )
         if resp_is_marker_attempt and not resp_is_valid_marker:
             errors.append(
                 "REDACTION_CLAIM_WITHOUT_MARKER: outputs.response marker is "
-                "malformed (missing or invalid original_hash; expected 64-char "
-                "lowercase hex)"
+                f"{_MARKER_MALFORMED_DETAIL}"
             )
     elif content_mode == "full":
         if ctx_is_valid_marker or resp_is_valid_marker:
@@ -617,23 +956,319 @@ def _check_gateway_redaction_markers_correct(receipt: dict) -> list[str]:
                 "but inputs/outputs contain spec section 2.11.1 markers "
                 "(claim/state mismatch)"
             )
+        if declared:
+            errors.append(
+                "REDACTION_CLAIM_WITHOUT_MARKER: content_mode='full' is claimed "
+                "but redacted_fields declares redacted paths (claim/state mismatch)"
+            )
 
     return errors
 
 
-def verify_content_hashes(receipt: dict) -> tuple[list, list]:
+_NON_CALL_EVENT_TYPES = frozenset({
+    "session_manifest",
+    "invocation_anomaly",
+    "cli_invocation_anomaly",
+    "api_invocation_anomaly",
+})
+
+
+def _is_hashes_only_gateway_call(receipt: dict) -> bool:
+    """Return ``True`` for a gateway tool-call receipt labeled ``hashes_only``.
+
+    Manifest and anomaly receipts, and non-gateway surfaces, are excluded and
+    keep the ordinary content-hash recompute.
+    """
+    return (
+        receipt.get("content_mode") == "hashes_only"
+        and receipt.get("enforcement_surface") == "gateway"
+        and receipt.get("event_type") not in _NON_CALL_EVENT_TYPES
+    )
+
+
+#: Ordinary interceptor call events eligible for a declared hashes_only
+#: content omission, keyed by the only enforcement surface that may emit them.
+_INTERCEPTOR_CALL_EVENT_TYPES: dict[str, frozenset[str]] = {
+    "cli_interceptor": frozenset({
+        "cli_invocation_allowed", "cli_invocation_halted", "cli_invocation_escalated",
+    }),
+    "http_interceptor": frozenset({
+        "api_invocation_allowed", "api_invocation_halted", "api_invocation_escalated",
+    }),
+}
+
+
+def _is_hashes_only_interceptor_call(receipt: dict) -> bool:
+    """Return ``True`` for an ordinary interceptor call labeled ``hashes_only``.
+
+    Only ``cli_invocation_{allowed,halted,escalated}`` on ``cli_interceptor``
+    and ``api_invocation_{allowed,halted,escalated}`` on ``http_interceptor``.
+    """
+    surface = receipt.get("enforcement_surface")
+    event_type = receipt.get("event_type")
+    if not isinstance(surface, str) or not isinstance(event_type, str):
+        return False
+    events = _INTERCEPTOR_CALL_EVENT_TYPES.get(surface)
+    return (
+        receipt.get("content_mode") == "hashes_only"
+        and events is not None
+        and event_type in events
+    )
+
+
+def _is_declared_hashes_only_interceptor_call(receipt: dict) -> bool:
+    """An in-scope interceptor call carrying the exact interceptor declaration.
+
+    Interceptor receipts without the declaration (legacy, including historic
+    receipts labeled ``hashes_only`` that retain content) keep the ordinary
+    content-hash recompute. A malformed declaration also keeps the recompute
+    and is rejected by ``_check_hashes_only_attribution``.
+    """
+    if not _is_hashes_only_interceptor_call(receipt):
+        return False
+    present, declaration = _content_omission_declaration(
+        receipt, _INTERCEPTOR_OMISSION_NAMESPACE,
+    )
+    return present and _is_exact_content_omission(declaration)
+
+
+def _verify_hashes_only_gateway_call(
+    receipt: dict, label: str = "gateway",
+) -> tuple[list, list]:
+    """Verify the ``hashes_only`` call shape (gateway, or declared interceptor).
+
+    The emitter stores empty ``inputs`` / ``outputs`` objects and preserves the
+    original ``context_hash`` / ``output_hash``. There is no content to rehash,
+    so the digests are format-checked only; their integrity rests on the full
+    fingerprint and Ed25519 signature, which are verified normally. Raw content
+    on a call labeled ``hashes_only`` is rejected.
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+    inputs = receipt.get("inputs", {})
+    outputs = receipt.get("outputs", {})
+    if not (isinstance(inputs, dict) and not inputs and isinstance(outputs, dict) and not outputs):
+        errors.append(
+            f"content_mode='hashes_only' {label} call carries raw inputs/outputs "
+            "(expected empty objects with preserved context_hash/output_hash)"
+        )
+    for field in ("context_hash", "output_hash"):
+        value = receipt.get(field)
+        if not (isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value)):
+            errors.append(
+                f"{field} is not a valid SHA-256 digest under "
+                "content_mode='hashes_only' (expected 64-char lowercase hex)"
+            )
+    if not errors:
+        warnings.append(
+            "content_mode='hashes_only': inputs/outputs omitted; context_hash and "
+            "output_hash are preserved digests and were not recomputed"
+        )
+    return errors, warnings
+
+
+# Exact fingerprint-bound omission declaration recorded by the gateway emitter
+# at extensions["com.sanna.gateway"]["content_omission"] for hashes_only call
+# receipts (extensions participate in the receipt fingerprint).
+_HASHES_ONLY_CONTENT_OMISSION: dict = {
+    "content_mode": "hashes_only",
+    "omitted_paths": ["inputs", "outputs"],
+    "retained_digests": ["context_hash", "output_hash"],
+    "independently_rehashable": False,
+}
+
+
+_GATEWAY_OMISSION_NAMESPACE = "com.sanna.gateway"
+# The TypeScript CLI / HTTP interceptor writers record the same exact
+# declaration at extensions["com.sanna.interceptor"]["content_omission"].
+_INTERCEPTOR_OMISSION_NAMESPACE = "com.sanna.interceptor"
+
+
+def _content_omission_declaration(
+    receipt: dict, namespace: str = _GATEWAY_OMISSION_NAMESPACE,
+) -> tuple[bool, object]:
+    """Return ``(present, value)`` for ``extensions[namespace].content_omission``."""
+    extensions = receipt.get("extensions")
+    if not isinstance(extensions, dict):
+        return False, None
+    ns_ext = extensions.get(namespace)
+    if not isinstance(ns_ext, dict) or "content_omission" not in ns_ext:
+        return False, None
+    return True, ns_ext["content_omission"]
+
+
+def _is_exact_content_omission(value: object) -> bool:
+    # Type-exact comparison: reject bool/int confusion (e.g. 0 for False).
+    if not isinstance(value, dict) or set(value) != set(_HASHES_ONLY_CONTENT_OMISSION):
+        return False
+    return all(
+        type(value[k]) is type(v) and value[k] == v
+        for k, v in _HASHES_ONLY_CONTENT_OMISSION.items()
+    )
+
+
+def _is_stripped_hashes_only_gateway_call(receipt: dict) -> bool:
+    if not _is_hashes_only_gateway_call(receipt):
+        return False
+    inputs = receipt.get("inputs")
+    outputs = receipt.get("outputs")
+    return isinstance(inputs, dict) and not inputs and isinstance(outputs, dict) and not outputs
+
+
+def _omission_malformed_error(namespace: str) -> str:
+    return (
+        "HASHES_ONLY_OMISSION_DECLARATION_MALFORMED: "
+        f"extensions['{namespace}'].content_omission must be exactly "
+        "{content_mode: 'hashes_only', omitted_paths: ['inputs', 'outputs'], "
+        "retained_digests: ['context_hash', 'output_hash'], "
+        "independently_rehashable: false}"
+    )
+
+
+def _is_stripped_hashes_only_interceptor_call(receipt: dict) -> bool:
+    if not _is_hashes_only_interceptor_call(receipt):
+        return False
+    inputs = receipt.get("inputs")
+    outputs = receipt.get("outputs")
+    return isinstance(inputs, dict) and not inputs and isinstance(outputs, dict) and not outputs
+
+
+def _check_interceptor_omission_attribution(receipt: dict) -> tuple[list[str], list[str]]:
+    """Attribute an interceptor hashes_only omission (declaration only).
+
+    Interceptors have no legacy signature fallback: a receipt without the
+    ``com.sanna.interceptor`` declaration is a legacy receipt verified by the
+    ordinary content-hash recompute, so there is nothing to attribute.
+    """
+    present, declaration = _content_omission_declaration(
+        receipt, _INTERCEPTOR_OMISSION_NAMESPACE,
+    )
+    if not present:
+        return [], []
+    if not _is_exact_content_omission(declaration):
+        return [_omission_malformed_error(_INTERCEPTOR_OMISSION_NAMESPACE)], []
+    if not _is_stripped_hashes_only_interceptor_call(receipt):
+        return [
+            "HASHES_ONLY_OMISSION_DECLARATION_MISMATCH: "
+            "extensions['com.sanna.interceptor'].content_omission is declared but "
+            "the receipt is not a content_mode='hashes_only' "
+            "cli_invocation_{allowed,halted,escalated} cli_interceptor or "
+            "api_invocation_{allowed,halted,escalated} http_interceptor call "
+            "receipt with empty inputs/outputs (claim/state mismatch)"
+        ], []
+    return [], [
+        "HASHES_ONLY_OMISSION_DECLARED: content omission attributed by the "
+        "fingerprint-bound extensions['com.sanna.interceptor'].content_omission "
+        "declaration; context_hash/output_hash were not independently recomputed"
+    ]
+
+
+def _check_hashes_only_attribution(
+    receipt: dict, signature_verified: bool,
+) -> tuple[list[str], list[str]]:
+    """Attribute a hashes_only content omission to the emitter (spec 2.14).
+
+    ``content_mode`` is unfingerprinted metadata, so on its own it cannot
+    attribute the omission of ``inputs`` / ``outputs``. A stripped gateway
+    call receipt is attributed when EITHER:
+
+    - it carries the exact ``extensions["com.sanna.gateway"].content_omission``
+      declaration (fingerprint-bound), OR
+    - (supported legacy receipts emitted before the declaration existed) its
+      Ed25519 receipt signature was verified against the caller-supplied
+      trusted public key.
+
+    Otherwise the omission is unattested and rejected. A malformed
+    declaration, or a declaration on a receipt that is not a stripped
+    hashes_only gateway call, is rejected regardless of signature. In every
+    accepted case the retained digests are reported as not independently
+    recomputed (see ``_verify_hashes_only_gateway_call``).
+
+    Ordinary CLI / HTTP interceptor calls are attributed only by the exact
+    ``extensions["com.sanna.interceptor"].content_omission`` declaration
+    (``_check_interceptor_omission_attribution``). Each namespace attributes
+    only its own surface: a gateway declaration on an interceptor receipt, or
+    an interceptor declaration on a gateway receipt, is a mismatch.
+    """
+    errors, warnings = _check_gateway_omission_attribution(receipt, signature_verified)
+    i_errors, i_warnings = _check_interceptor_omission_attribution(receipt)
+    return errors + i_errors, warnings + i_warnings
+
+
+def _check_gateway_omission_attribution(
+    receipt: dict, signature_verified: bool,
+) -> tuple[list[str], list[str]]:
+    errors: list[str] = []
+    warnings: list[str] = []
+    present, declaration = _content_omission_declaration(receipt)
+    stripped = _is_stripped_hashes_only_gateway_call(receipt)
+
+    if present and not _is_exact_content_omission(declaration):
+        errors.append(_omission_malformed_error(_GATEWAY_OMISSION_NAMESPACE))
+        return errors, warnings
+    if present and not stripped:
+        errors.append(
+            "HASHES_ONLY_OMISSION_DECLARATION_MISMATCH: content_omission is "
+            "declared but the receipt is not a content_mode='hashes_only' gateway "
+            "call receipt with empty inputs/outputs (claim/state mismatch)"
+        )
+        return errors, warnings
+    if not stripped:
+        return errors, warnings
+
+    if present:
+        warnings.append(
+            "HASHES_ONLY_OMISSION_DECLARED: content omission attributed by the "
+            "fingerprint-bound extensions['com.sanna.gateway'].content_omission "
+            "declaration; context_hash/output_hash were not independently recomputed"
+        )
+    elif signature_verified:
+        warnings.append(
+            "HASHES_ONLY_LEGACY_SIGNED: legacy hashes_only receipt without a "
+            "content_omission declaration; omission attributed via the verified "
+            "trusted receipt signature; context_hash/output_hash were not "
+            "independently recomputed"
+        )
+    else:
+        errors.append(
+            "HASHES_ONLY_OMISSION_UNATTESTED: content_mode='hashes_only' gateway "
+            "call omits inputs/outputs without a fingerprint-bound "
+            "extensions['com.sanna.gateway'].content_omission declaration and no "
+            "trusted receipt signature was verified; the omission cannot be "
+            "attributed to the emitter"
+        )
+    return errors, warnings
+
+
+def verify_content_hashes(
+    receipt: dict, profile: str = RECEIPT_PROFILE_CANONICAL,
+) -> tuple[list, list]:
     """Verify context_hash and output_hash match actual content.
 
-    Auto-detects hash length (16-hex legacy or 64-hex v0.13.0+).
+    Auto-detects hash length (16-hex legacy or 64-hex v0.13.0+). ``inputs``
+    and ``outputs`` are encoded under the receipt canonicalization
+    ``profile`` (``verify_receipt`` passes the one profile it selected).
 
     When a receipt contains redaction markers (SEC-1), the verifier
     hashes the marker-bearing ``inputs``/``outputs`` as-is (since the
     receipt was signed with markers in place) and reports which fields
     are redacted in the warnings list.
 
+    A ``content_mode='hashes_only'`` gateway call receipt, or an ordinary
+    CLI / HTTP interceptor call carrying the exact fingerprint-bound
+    ``extensions["com.sanna.interceptor"].content_omission`` declaration,
+    carries no content and is handled by ``_verify_hashes_only_gateway_call``
+    instead. Interceptor receipts without that declaration are recomputed
+    ordinarily.
+
     Returns:
         ``(errors, warnings)`` — two lists of strings.
     """
+    if _is_hashes_only_gateway_call(receipt):
+        return _verify_hashes_only_gateway_call(receipt)
+    if _is_declared_hashes_only_interceptor_call(receipt):
+        return _verify_hashes_only_gateway_call(receipt, label="interceptor")
+
     errors: list[str] = []
     warnings: list[str] = []
 
@@ -646,11 +1281,11 @@ def verify_content_hashes(receipt: dict) -> tuple[list, list]:
     # Detect hash length from stored hashes
     truncate = 16 if len(stored_context_hash) == 16 else 64
 
-    computed_context_hash = hash_obj(inputs, truncate=truncate)
+    computed_context_hash = hash_receipt_obj(inputs, truncate, profile)
     if computed_context_hash != stored_context_hash:
         errors.append(f"context_hash mismatch: computed {computed_context_hash}, stored {stored_context_hash} (inputs may have been tampered)")
 
-    computed_output_hash = hash_obj(outputs, truncate=truncate)
+    computed_output_hash = hash_receipt_obj(outputs, truncate, profile)
     if computed_output_hash != stored_output_hash:
         errors.append(f"output_hash mismatch: computed {computed_output_hash}, stored {stored_output_hash} (outputs may have been tampered)")
 
@@ -678,6 +1313,53 @@ def verify_constitution_hash(receipt: dict) -> list:
     return errors
 
 
+_STATUS_EVIDENCE_HASH_PATTERN = re.compile(r"[a-f0-9]{64}")
+
+
+def verify_constitution_status_binding(receipt: dict) -> list:
+    """CFC-C (spec Sections 2.23.4 and 4.6): bind halt evidence to the cited policy.
+
+    When ``enforcement.constitution_status_evidence`` is present (a non-null
+    value), its ``constitution_policy_hash`` must be a 64-char lowercase
+    SHA-256 hex string exactly equal to ``constitution_ref.policy_hash``. A
+    malformed evidence object or a missing, malformed or different reference
+    is an error. Absent or null evidence is out of scope (no errors), matching
+    the schema's CFC-B/CFC-D treatment of null evidence. Purely local: no
+    policy or network lookup.
+    """
+    enforcement = receipt.get("enforcement")
+    if not isinstance(enforcement, dict):
+        return []
+    evidence = enforcement.get("constitution_status_evidence")
+    if evidence is None:
+        return []
+
+    prefix = "CFC-C (spec Section 2.23.4): "
+    if not isinstance(evidence, dict):
+        return [f"{prefix}enforcement.constitution_status_evidence must be an object"]
+    evidence_hash = evidence.get("constitution_policy_hash")
+    if not isinstance(evidence_hash, str) or not _STATUS_EVIDENCE_HASH_PATTERN.fullmatch(evidence_hash):
+        return [
+            f"{prefix}enforcement.constitution_status_evidence.constitution_policy_hash "
+            "is missing or malformed (expected 64 lowercase hex chars)"
+        ]
+    constitution_ref = receipt.get("constitution_ref")
+    ref_hash = (
+        constitution_ref.get("policy_hash") if isinstance(constitution_ref, dict) else None
+    )
+    if not isinstance(ref_hash, str) or not ref_hash:
+        return [
+            f"{prefix}constitution status evidence is present but the receipt has no "
+            "constitution_ref.policy_hash to bind it to"
+        ]
+    if ref_hash != evidence_hash:
+        return [
+            f"{prefix}enforcement.constitution_status_evidence.constitution_policy_hash "
+            f"'{evidence_hash}' does not equal constitution_ref.policy_hash '{ref_hash}'"
+        ]
+    return []
+
+
 def verify_constitution_chain(
     receipt: dict,
     constitution_path: str,
@@ -698,7 +1380,7 @@ def verify_constitution_chain(
     """
     errors = []
 
-    from .constitution import load_constitution, compute_constitution_hash, compute_content_hash, SannaConstitutionError
+    from .constitution import load_constitution, compute_constitution_hash, SannaConstitutionError
 
     try:
         constitution = load_constitution(constitution_path)
@@ -797,13 +1479,23 @@ def _verify_approval_chain(
     """Verify the constitution approval chain.
 
     Checks:
-    1. If constitution has approval, content_hash matches recomputed value.
+    1. If constitution has approval, content_hash binds the exact
+       author-signed revision (error if it binds nothing; warning with
+       limited scope if it is a legacy core-policy-hash record).
     2. If approver public key provided, verify approval Ed25519 signature.
+       Without one, an 'approved' record must still carry a structurally
+       valid Ed25519 signature (error if missing/malformed; warning that it
+       is unverified otherwise).
     3. Receipt's constitution_approval matches constitution's approval.
 
     Returns (errors, warnings) tuple.
     """
-    from .constitution import compute_content_hash, _approval_record_to_signable_dict
+    from .constitution import (
+        classify_approval_binding,
+        _approval_record_to_signable_dict,
+        APPROVAL_SCOPE_LEGACY_CORE_POLICY,
+        APPROVAL_SCOPE_UNBOUND,
+    )
     from .hashing import canonical_json_bytes
 
     errors = []
@@ -815,13 +1507,16 @@ def _verify_approval_chain(
     if approval is not None and approval.current is not None:
         record = approval.current
 
-        # 1. Verify content_hash matches
-        computed_hash = compute_content_hash(constitution)
-        if record.content_hash != computed_hash:
+        # 1. Verify content_hash binds the exact author-signed revision.
+        # Legacy records (content_hash == core policy_hash) are reported
+        # with their limited scope; they never count as current approval.
+        binding = classify_approval_binding(constitution, record)
+        if binding.scope == APPROVAL_SCOPE_UNBOUND:
             errors.append(
-                f"Approval content_hash mismatch: recorded {record.content_hash[:16]}..., "
-                f"computed {computed_hash[:16]}... — constitution content may have been tampered"
+                "Approval content_hash mismatch: " + binding.describe()
             )
+        elif binding.scope == APPROVAL_SCOPE_LEGACY_CORE_POLICY:
+            warnings.append(binding.describe())
 
         # 2. Verify approval status — pending/revoked are warnings, not errors
         if record.status not in ("approved", "pending", "revoked"):
@@ -850,14 +1545,37 @@ def _verify_approval_chain(
                         errors.append("Approval signature verification FAILED")
                 except (ValueError, TypeError, OSError) as e:
                     errors.append(f"Approval signature verification error: {e}")
-        elif record.status == "approved" and record.approval_signature:
-            warnings.append(
-                "Approval signature present but no --approver-public-key provided "
-                "— signature not verified"
-            )
+        elif record.status == "approved":
+            # Without an approver key the signature cannot be authenticated,
+            # but an 'approved' record must still carry a structurally valid
+            # Ed25519 signature: a missing or malformed one is never an
+            # approval, whatever its binding scope.
+            from .crypto import _is_well_formed_signature_b64
+            if not record.approval_signature:
+                errors.append(
+                    "Constitution approval record claims 'approved' but "
+                    "approval_signature is missing/empty"
+                )
+            elif not _is_well_formed_signature_b64(record.approval_signature):
+                errors.append(
+                    "Constitution approval record claims 'approved' but "
+                    "approval_signature is not a structurally valid Ed25519 "
+                    "signature (expected base64 of 64 bytes)"
+                )
+            else:
+                warnings.append(
+                    "Approval signature present but no --approver-public-key provided "
+                    "— signature not verified"
+                )
 
-        # 4. Cross-check receipt's constitution_approval if present
-        if receipt_approval:
+        # 4. Cross-check receipt's constitution_approval if present.
+        # The SDK reports records that do not bind the current revision as
+        # "unapproved"; that is consistent (the binding problem is reported
+        # above), not a hidden approval.
+        if receipt_approval and not (
+            receipt_approval.get("status") == "unapproved"
+            and not binding.binds_current_revision
+        ):
             if receipt_approval.get("content_hash") != record.content_hash:
                 errors.append(
                     "Receipt constitution_approval.content_hash does not match "
@@ -890,6 +1608,8 @@ def verify_receipt(
     constitution_path: str | None = None,
     constitution_public_key_path: str | None = None,
     approver_public_key_path: str | None = None,
+    *,
+    receipt_profile: str | None = None,
 ) -> VerificationResult:
     """
     Full receipt verification.
@@ -906,6 +1626,10 @@ def verify_receipt(
         constitution_path: Path to the constitution YAML file.
         constitution_public_key_path: Path to the constitution signing public key.
         approver_public_key_path: Path to the approver public key.
+        receipt_profile: Canonicalization profile already selected by the
+            caller with :func:`select_receipt_profile` (e.g. a bundle that
+            verifies fingerprint and signature separately). Omit to let this
+            function select it.
 
     Exit codes:
       0 = valid
@@ -996,8 +1720,24 @@ def verify_receipt(
     hash_errors = verify_hash_format(receipt)
     errors.extend(hash_errors)
 
+    # 2a. One canonicalization profile governs the content hashes, both
+    # fingerprints and the signature. Only receipts whose property-name order
+    # differs between profiles need selection (canonical first, then the
+    # historic TypeScript UTF-16 order).
+    if not receipt_key_orders_diverge(receipt):
+        receipt_profile = RECEIPT_PROFILE_CANONICAL
+    elif receipt_profile is None:
+        receipt_profile = select_receipt_profile(
+            receipt,
+            _selection_public_key(receipt, public_key_path, public_key_pem),
+        )
+    if receipt_profile == RECEIPT_PROFILE_LEGACY_TS_UTF16:
+        warnings.append(LEGACY_TS_UTF16_PROFILE_WARNING)
+
     # 2b. Content hash verification (detects content tampering)
-    content_hash_errors, content_hash_warnings = verify_content_hashes(receipt)
+    content_hash_errors, content_hash_warnings = verify_content_hashes(
+        receipt, profile=receipt_profile,
+    )
     warnings.extend(content_hash_warnings)
     if content_hash_errors:
         errors.extend(content_hash_errors)
@@ -1013,6 +1753,10 @@ def verify_receipt(
     # 2c. Constitution hash format check
     constitution_errors = verify_constitution_hash(receipt)
     errors.extend(constitution_errors)
+
+    # 2d. CFC-C halt-evidence binding (spec §2.23.4, §4.6). Only fires when
+    # constitution status evidence is present; any error blocks a valid verdict.
+    errors.extend(verify_constitution_status_binding(receipt))
 
     # 3a. v1.3+ minimum-required-fields assertion (SAN-213)
     _cv_str = receipt.get("checks_version", "")
@@ -1084,7 +1828,9 @@ def verify_receipt(
 
     # 3. Fingerprint verification
     try:
-        fp_match, fp_computed, fp_expected = verify_fingerprint(receipt)
+        fp_match, fp_computed, fp_expected = verify_fingerprint(
+            receipt, profile=receipt_profile,
+        )
     except (TypeError, ValueError) as e:
         return VerificationResult(
             valid=False, exit_code=3,
@@ -1109,18 +1855,30 @@ def verify_receipt(
         warnings.append("Receipt has FAIL status with critical check failure but no enforcement recorded")
 
     # 7. Receipt signature verification (if public key provided)
+    signature_verified = False
     if public_key_path is not None or public_key_pem is not None:
         sig_block = receipt.get("receipt_signature")
         if not sig_block:
             errors.append("Receipt has no signature but a public key was provided")
         else:
-            from .crypto import verify_receipt_signature, verify_receipt_signature_from_pem
-            if public_key_path is not None:
-                sig_valid = verify_receipt_signature(receipt, public_key_path)
-            else:
-                sig_valid = verify_receipt_signature_from_pem(receipt, public_key_pem)
+            from .crypto import _verify_receipt_with_key
+            sig_valid = _verify_receipt_with_key(
+                receipt,
+                _load_receipt_public_key(public_key_path, public_key_pem),
+                receipt_profile,
+            )
             if not sig_valid:
                 errors.append("Receipt signature verification FAILED — receipt may have been tampered")
+            else:
+                signature_verified = True
+
+    # 7b. hashes_only content-omission attribution (fingerprint-bound
+    # declaration, or verified trusted signature for legacy receipts).
+    attribution_errors, attribution_warnings = _check_hashes_only_attribution(
+        receipt, signature_verified,
+    )
+    errors.extend(attribution_errors)
+    warnings.extend(attribution_warnings)
 
     # 8. Constitution chain verification (if constitution path provided)
     if constitution_path:
@@ -1138,7 +1896,7 @@ def verify_receipt(
         )
 
     # 9. Receipt Triad verification (Block I — v2 gateway receipts)
-    triad_result = verify_receipt_triad(receipt)
+    triad_result = verify_receipt_triad(receipt, receipt_profile)
     if triad_result.present:
         errors.extend(triad_result.errors)
         warnings.extend(triad_result.warnings)
@@ -1219,10 +1977,28 @@ def verify_receipt(
     )
 
 
+class DuplicateReceiptIdError(ValueError):
+    """A receipt set contains repeated receipt_id values (see verify_receipt_set)."""
+
+    def __init__(self, duplicate_ids: list):
+        self.duplicate_ids = list(duplicate_ids)
+        super().__init__(
+            "Receipt set contains duplicate receipt_id values "
+            f"({', '.join(repr(d) for d in self.duplicate_ids)}); per-receipt results "
+            "cannot be reported unambiguously"
+        )
+
+
 def verify_receipt_set(
     receipts: list[dict],
     schema: dict | None = None,
     public_key: object | None = None,
+    *,
+    public_key_path: str | None = None,
+    public_key_pem: bytes | str | None = None,
+    constitution_path: str | None = None,
+    constitution_public_key_path: str | None = None,
+    approver_public_key_path: str | None = None,
 ) -> dict[str, "VerificationResult"]:
     """Verify a set of receipts with cross-receipt checks (SAN-358).
 
@@ -1233,13 +2009,50 @@ def verify_receipt_set(
     Args:
         receipts: List of receipt dicts.
         schema: JSON schema dict (optional; loaded from default path if None).
-        public_key: Unused placeholder for signature verification (optional).
+        public_key: Reserved; never used for verification. Passing anything
+            other than ``None`` raises ``ValueError`` so a caller cannot
+            believe signatures were checked when they were not. Use
+            ``public_key_path`` or ``public_key_pem``.
+        public_key_path: Trusted Ed25519 public key PEM file. Every member is
+            verified against this one key exactly as :func:`verify_receipt`
+            does for a single receipt (an unsigned member, or one whose
+            signature does not verify, is invalid). Mutually exclusive with
+            ``public_key_pem``. Per-member key resolution is not performed.
+        public_key_pem: Trusted Ed25519 public key in PEM form; same
+            semantics as ``public_key_path``.
+        constitution_path, constitution_public_key_path,
+        approver_public_key_path: Passed unchanged to
+            :func:`verify_receipt` for every member (single-receipt semantics).
 
     Returns:
         Mapping from receipt_id to VerificationResult. Each result includes
         any cross-receipt checks merged into its checks list.
+
+    Raises:
+        DuplicateReceiptIdError: Two or more receipts share a receipt_id, so
+            per-receipt results cannot be reported unambiguously.
     """
     from .verify_manifest import verify_invocation_anomaly_receipt
+
+    if public_key is not None:
+        raise ValueError(
+            "verify_receipt_set(public_key=...) is not supported; pass "
+            "public_key_path= or public_key_pem= to verify member signatures"
+        )
+    if public_key_path is not None and public_key_pem is not None:
+        raise ValueError("Cannot specify both public_key_path and public_key_pem")
+
+    # Results are keyed by receipt_id; a repeated id would overwrite one
+    # member's result with another's, so reject the ambiguous input.
+    seen_ids: set = set()
+    duplicate_ids: list = []
+    for r in receipts:
+        rid = r.get("receipt_id", "")
+        if rid in seen_ids and rid not in duplicate_ids:
+            duplicate_ids.append(rid)
+        seen_ids.add(rid)
+    if duplicate_ids:
+        raise DuplicateReceiptIdError(duplicate_ids)
 
     if schema is None:
         schema = load_schema()
@@ -1252,18 +2065,28 @@ def verify_receipt_set(
 
     for receipt in receipts:
         receipt_id = receipt.get("receipt_id", "")
-        result = verify_receipt(receipt, schema)
+        result = verify_receipt(
+            receipt, schema,
+            public_key_path=public_key_path,
+            public_key_pem=public_key_pem,
+            constitution_path=constitution_path,
+            constitution_public_key_path=constitution_public_key_path,
+            approver_public_key_path=approver_public_key_path,
+        )
 
         event_type = receipt.get("event_type")
         if event_type in _ANOMALY_TYPES:
-            # Run cross-receipt checks with the full receipt set.
-            cross_checks = verify_invocation_anomaly_receipt(receipt, receipt_set=receipts)
+            # Run cross-receipt checks with the full receipt set. Only checks
+            # 11 and 12 depend on the set; the per-receipt checks (event type,
+            # redaction_markers_correct) were already counted by verify_receipt()
+            # and must not be counted twice.
+            from .verify_manifest import CROSS_RECEIPT_CHECK_NAMES as _CROSS_NAMES
+            cross_checks = [
+                c for c in verify_invocation_anomaly_receipt(receipt, receipt_set=receipts)
+                if c.name in _CROSS_NAMES
+            ]
             # Merge cross-receipt checks into the result, replacing the WARN
             # placeholders that verify_receipt() emitted for checks 11 and 12.
-            _CROSS_NAMES = {
-                "anomaly_parent_receipts_resolves_to_session_manifest",
-                "anomaly_attempted_capability_in_parent_suppressed_or_absent",
-            }
             retained = [c for c in result.checks if c.name not in _CROSS_NAMES]
             merged_checks = retained + cross_checks
 

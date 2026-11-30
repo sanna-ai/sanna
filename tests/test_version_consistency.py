@@ -14,7 +14,7 @@ from sanna.middleware import sanna_observe
 class TestVersionConsistency:
 
     def test_version_value(self):
-        assert sanna.__version__ == "1.5.0"
+        assert sanna.__version__ == "1.6.0"
 
     def test_version_matches_tool_version(self):
         assert sanna.__version__ == TOOL_VERSION
@@ -57,6 +57,26 @@ class TestVersionConsistency:
         """CLI module references TOOL_VERSION which matches __version__."""
         from sanna.cli import TOOL_VERSION as cli_tool_version
         assert cli_tool_version == sanna.__version__
+
+    def test_sanna_verify_version_reports_sdk_version(self, capsys, monkeypatch):
+        """`sanna-verify --version` reports the SDK version, not a stale
+        independent verifier version (operators use it to confirm artifacts)."""
+        import pytest
+        from sanna.cli import main_verify
+        monkeypatch.setattr(sys, "argv", ["sanna-verify", "--version"])
+        with pytest.raises(SystemExit) as exc:
+            main_verify()
+        assert exc.value.code == 0
+        assert capsys.readouterr().out.strip() == f"sanna-verify {sanna.__version__}"
+
+    def test_sanna_verify_aarm_version_reports_sdk_version(self, capsys, monkeypatch):
+        import pytest
+        from sanna.cli import main_verify
+        monkeypatch.setattr(sys, "argv", ["sanna-verify", "aarm", "--version"])
+        with pytest.raises(SystemExit) as exc:
+            main_verify()
+        assert exc.value.code == 0
+        assert capsys.readouterr().out.strip() == f"sanna-verify-aarm {sanna.__version__}"
 
     def test_version_from_version_module(self):
         """version.py is the single source of truth."""
