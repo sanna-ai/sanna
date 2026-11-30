@@ -3,8 +3,8 @@
 Deterministic test vectors for third-party Sanna SDK verifier implementations.
 
 The Ed25519 seed used to generate these vectors is **INTENTIONALLY PUBLIC**.
-The corresponding private key is NOT secret and MUST NOT be added to any
-production trust anchor. The vectors exist so third-party SDK implementations
+Anyone can derive the private key. Keep the corresponding public key and key
+ID out of production trust configuration. The vectors exist so third-party SDK implementations
 can reproduce signatures byte-for-byte and verify their canonicalization +
 signing pipelines match Sanna's specification.
 
@@ -26,12 +26,13 @@ and key_id are committed alongside the signed output for verifier convenience.
 
 ## Canonicalization Rules
 
-Sanna uses RFC 8785 (JSON Canonicalization Scheme) with a restricted type set:
+These vectors use the generator's restricted canonical JSON inputs. The
+vectors cover these rules.
 
 1. **Sorted keys** — lexicographic at every nesting level
 2. **Compact separators** — `","` and `":"` with no spaces
 3. **UTF-8 encoding** — `ensure_ascii=False`, non-ASCII preserved
-4. **Integers only** — floats are rejected at the signing boundary
+4. **Integer values** — the vectors use integers without a decimal point
 5. **JSON primitives** — `null`, `true`, `false` (lowercase)
 
 ## Signing Schemes

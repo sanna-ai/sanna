@@ -1,11 +1,50 @@
-# Sanna — Trust Infrastructure for AI Agents
+# Sanna Python SDK
 
 [![PyPI version](https://img.shields.io/pypi/v/sanna)](https://pypi.org/project/sanna/)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/12284/badge)](https://www.bestpractices.dev/projects/12284)
 
-Sanna generates portable cryptographic receipts attesting to governance outcomes. The `@sanna_observe` decorator is post-execution detection and attestation -- the wrapped function executes before output checks run, so its side effects are not prevented; the gateway and interceptor surfaces enforce governance pre-execution and block disallowed actions before they occur. An opt-in pre-execution reasoning gate in `@sanna_observe` activates when a constitution defines reasoning checks and `_justification` is supplied. Constitution-as-code: your governance rules live in version-controlled YAML, not in a vendor dashboard.
+The Sanna Python SDK records governance decisions in JSON receipts. You define
+governance rules in a YAML constitution. The gateway and interceptors can block
+covered actions before they run. The `@sanna_observe` decorator checks outputs
+after the wrapped function runs. It also supports a pre-execution reasoning
+check when the constitution defines the check and the caller supplies
+`_justification`.
 
-## What's New in v1.5.0
+## Stage the Sanna 1.6.0 receipt verifier
+
+Use this opt-in update to verify one signed receipt at a time. Install the
+verifier in a new virtual environment, separate from any gateway, middleware,
+or other process that generates or signs receipts. The SDK wheel includes
+writer commands. Use the runbook's fixed command and dedicated read-only service
+identity to limit access to the verifier.
+
+Download `sanna-governance-verifiers-1.6.0.tar.gz` from the
+[Sanna 1.6.0 GitHub Release](https://github.com/sanna-ai/sanna/releases/tag/v1.6.0).
+The archive contains a top-level `artifacts/` directory. The Python wheelhouse
+targets CPython 3.10 on macOS arm64. Follow the
+[verifier staging runbook](https://github.com/sanna-ai/sanna-ts/blob/98b009a7b273b98ecc99636c450f31024648d79f/docs/verifier-first-staging.md)
+to check the delivered hashes, install offline from the locked wheelhouse, and
+run the receipt checks before deploying the verifier.
+
+### Authenticate one receipt
+
+Use a public key that your operator has configured for the receipt issuer.
+The paths below are examples from the staging runbook.
+
+```bash
+/opt/sanna-verify/py-1.6.0/venv/bin/python -I \
+  /opt/sanna-verify/py-1.6.0/venv/bin/sanna-verify \
+  /var/lib/sanna-verify/work/7f3c9a1e.json \
+  --strict --public-key /etc/sanna-verify/keys/issuer-gateway-prod.pem \
+  --format json
+```
+
+Accept the receipt when the command exits with status `0` and its JSON result
+contains both `"valid": true` and `"signature_verified": true`. An unsigned
+receipt, a missing or incorrect key, or a receipt that fails verification
+produces a nonzero exit status.
+
+## Changes in version 1.5.0
 
 - **`enforcement_surface` field** — Receipts now record which SDK component generated them (`middleware`, `gateway`, `cli_interceptor`, `http_interceptor`).
 - **`invariants_scope` field** — Receipts record which invariants were evaluated (`full`, `authority_only`, `limited`, `none`).
@@ -13,38 +52,38 @@ Sanna generates portable cryptographic receipts attesting to governance outcomes
 - **Schema cross-field consistency** — `allOf` rules enforce `halted → FAIL`, `warned → WARN`, `allowed → PASS`.
 - **`skip_default_checks` parameter** — Interceptor receipts derive status from `enforcement.action` without running C1-C5 checks (SAN-216).
 
-### Previous: v1.1.0
+### Changes in version 1.1.0
 
 - **Subprocess interceptor hardening** — Shell metacharacter bypass fix (SAN-35), `os.exec*/spawn*/popen` patching (SAN-42), TOCTOU race mitigation on binary path resolution (SAN-44), wrapper script bypass detection (SAN-45), thread-safe restore (SAN-46), env var manipulation bypass prevention (SAN-47).
 - **Fingerprint edge-case alignment** — Python edge cases aligned with TypeScript SDK and spec (SAN-27).
 - **Narrowed exception handling** — Broad `except Exception` replaced with specific exception types across the codebase (SAN-1).
 
-## Quick Start — Library Mode
+## Record receipts from a Python function
+
+Use a separate SDK environment for this receipt-writing example.
 
 ```bash
 pip install sanna
 ```
 
-Set up governance (one-time):
+Run `sanna init` to create `constitution.yaml`. Edit the constitution to
+define your policy, then run `sanna keygen`. Replace the example key path with
+the private key path that `sanna keygen` prints.
 
 ```bash
-sanna init         # Choose template, set agent name, enforcement level
-sanna keygen       # Generate Ed25519 keypair (~/.sanna/keys/)
-# Output:
-#   Generated Ed25519 keypair (a1b2c3d4e5f6...)
-#   Private key: /Users/you/.sanna/keys/a1b2c3d4e5f6...7890.key
-#   Public key:  /Users/you/.sanna/keys/a1b2c3d4e5f6...7890.pub
-sanna sign constitution.yaml --private-key ~/.sanna/keys/<key-id>.key
+sanna sign constitution.yaml --private-key /path/to/author.key
 ```
 
-Now wrap the functions you want to govern. `@sanna_observe` decorates the functions you choose — internal reasoning, prompt construction, and non-governed function calls produce no receipts.
+Use the matching public key path when you configure `@sanna_observe`.
+The decorator records calls to the functions you wrap. To sign those receipts,
+also configure `private_key_path` with the receipt signer's private key.
 
 ```python
 from sanna import sanna_observe, SannaHaltError
 
 @sanna_observe(
     constitution_path="constitution.yaml",
-    constitution_public_key_path="~/.sanna/keys/<key-id>.pub",  # from sanna keygen above
+    constitution_public_key_path="/path/to/author.pub",
 )
 def my_agent(query: str, context: str) -> str:
     return "Based on the data, revenue grew 12% year-over-year."
@@ -66,26 +105,34 @@ except SannaHaltError as e:
     print(f"HALTED: {e}")  # Constitution violation detected
 ```
 
-## Quick Start — Gateway Mode
+## Route MCP tool calls through the gateway
 
-No code changes to your agent. The gateway sits between your MCP client and downstream servers.
+Use a separate SDK environment to run the gateway between a Model Context
+Protocol (MCP) client and its downstream servers.
 
 ```bash
-pip install sanna[mcp]
-
-sanna init         # Creates constitution.yaml + gateway.yaml
+pip install "sanna[mcp]"
+sanna init
+sanna keygen --label author
 sanna keygen --label gateway
-sanna sign constitution.yaml --private-key ~/.sanna/keys/<key-id>.key
-sanna gateway --config gateway.yaml
 ```
 
-Minimum `gateway.yaml`:
+Choose to generate `gateway.yaml` when `sanna init` prompts you. Edit the
+constitution, then sign it with the author private key. Use the key paths that
+`sanna keygen` prints.
+
+```bash
+sanna sign constitution.yaml --private-key /path/to/author.key
+```
+
+Configure the author public key for constitution verification and the gateway
+private key for receipt signing in `gateway.yaml`.
 
 ```yaml
 gateway:
   constitution: ./constitution.yaml
-  signing_key: ~/.sanna/keys/<gateway-key-id>.key        # Key generated by sanna keygen
-  constitution_public_key: ~/.sanna/keys/<author-key-id>.pub  # Public key of constitution signer
+  signing_key: /path/to/gateway.key
+  constitution_public_key: /path/to/author.pub
   receipt_store: .sanna/receipts/
 
 downstream:
@@ -97,7 +144,17 @@ downstream:
     default_policy: can_execute
 ```
 
-Point your MCP client (Claude Desktop, Claude Code, Cursor) at the gateway instead of directly at your downstream servers. Every tool call is now governed. The gateway governs tool calls that pass through it — only actions that cross the governance boundary produce receipts. Reasoning is captured via the explicit `_justification` parameter in tool calls, not from internal model reasoning. The gateway cannot observe LLM chain-of-thought.
+Set `OPENAPI_MCP_HEADERS` in the gateway environment for this example.
+Validate the configuration, then start the gateway.
+
+```bash
+sanna check-config gateway.yaml
+sanna gateway --config gateway.yaml
+```
+
+Configure your MCP client to launch the gateway. The gateway applies policy
+to tool calls that it receives. It records reasoning only when the call
+includes a `_justification` value.
 
 ```
 MCP Client (Claude Desktop / Claude Code / Cursor)
@@ -113,9 +170,9 @@ sanna-gateway
 Downstream MCP Servers (Notion, GitHub, filesystem, etc.)
 ```
 
-## Demo
+## Run a local receipt-writing demo
 
-Run a self-contained governance demo — no external dependencies:
+Run this demo in the SDK environment. It requires no external services.
 
 ```bash
 sanna demo
@@ -127,7 +184,8 @@ This generates keys, creates a constitution, simulates a governed tool call, gen
 
 **Constitution** — YAML document defining what the agent can, cannot, and must escalate. Ed25519-signed. Modification after signing is detected on load. Constitution signing (via `sanna sign`) is required for enforcement. Constitution approval is an optional additional governance step for multi-party review workflows.
 
-**Receipt** — JSON artifact binding inputs, reasoning, action, and check results into a cryptographically signed, schema-validated, deterministically fingerprinted record. Receipts are generated per governed action — when an agent calls a tool or executes a decorated function — not per conversational turn. An agent that reasons for twenty turns and executes one action produces one receipt.
+**Receipt.** A JSON record of a governed action. Its fingerprint binds recorded
+data and check results. Receipt writers can sign the record with Ed25519.
 
 **Coherence Checks (C1-C5)** — Five built-in deterministic heuristics. No API calls or external dependencies.
 
@@ -141,11 +199,18 @@ This generates keys, creates a constitution, simulates a governed tool call, gen
 
 **Authority Boundaries** — `cannot_execute` (deny, checked first, tool names only), `must_escalate` (prompt user, checked second, matches full action context including parameters), `can_execute` (allow, checked third, tool names only). A tool in `can_execute` is still subject to `must_escalate` conditions. Policy cascade: per-tool override > server default > constitution.
 
-**Key Management** — Public keys are stored in `~/.sanna/keys/` and referenced by their key ID (SHA-256 fingerprint of the public key). For verification, pass the public key path explicitly via `--public-key` on the CLI or `constitution_public_key_path` in code. See [docs/key-management.md](https://github.com/sanna-ai/sanna/blob/main/docs/key-management.md) for key roles and rotation.
+**Key management.** By default, `sanna keygen` saves keys in `~/.sanna/keys/`.
+A key ID is the SHA-256 hash of the raw public key. For receipt authentication,
+pass the trusted receipt signer key with `--public-key` in the CLI or
+`public_key_path` in `verify_receipt()`. Use `constitution_public_key_path` for
+the constitution author's key. See the [key management guide](docs/key-management.md).
 
 ## Receipt Format
 
-Every governed action produces a reasoning receipt — a JSON artifact that cryptographically binds inputs, outputs, check results, and constitution provenance. See [spec/sanna-specification-v1.5.md](https://github.com/sanna-ai/sanna-protocol/blob/main/spec/sanna-specification-v1.5.md) for the full specification.
+A reasoning receipt binds recorded inputs, outputs, check results, and
+constitution provenance. See the
+[Sanna protocol specification](https://github.com/sanna-ai/sanna-protocol/blob/main/spec/sanna-specification-v1.5.md)
+for the receipt format.
 
 **Identification**
 
@@ -411,7 +476,7 @@ Five additional gateway-oriented templates are available in `examples/constituti
 
 ## CLI Reference
 
-All commands are available as `sanna <command>` or `sanna-<command>`:
+The table lists commands for the general SDK. Run `sanna --help` for the available subcommands.
 
 | Command | Description |
 |---------|-------------|
@@ -425,7 +490,7 @@ All commands are available as `sanna <command>` or `sanna-<command>`:
 | `sanna inspect` | Pretty-print receipt contents |
 | `sanna check-config` | Validate gateway config (dry-run) |
 | `sanna gateway` | Start MCP enforcement proxy |
-| `sanna mcp` | Start MCP server (7 tools, stdio transport) |
+| `sanna mcp` | Start the MCP server using standard input and output |
 | `sanna diff` | Diff two constitutions (text/JSON/markdown) |
 | `sanna drift-report` | Fleet governance drift report |
 | `sanna bundle-create` | Create evidence bundle zip |
@@ -439,7 +504,7 @@ All commands are available as `sanna <command>` or `sanna-<command>`:
 
 ## API Reference
 
-The top-level `sanna` package exports 23 names:
+The top-level `sanna` package provides these imports.
 
 ```python
 from sanna import (
@@ -474,43 +539,35 @@ from sanna import (
 
 Everything else imports from submodules: `sanna.constitution`, `sanna.crypto`, `sanna.enforcement`, `sanna.evaluators`, `sanna.verify`, `sanna.bundle`, `sanna.hashing`, `sanna.drift`, `sanna.sinks`, `sanna.constitution_diff`.
 
-## Verification
+## Check receipt integrity and supporting evidence
 
-Verification proves four properties:
+The standard receipt checks cover schema, fingerprint, content hashes, and
+status consistency. For signer authentication, use
+[the strict single-receipt command](#authenticate-one-receipt) with a trusted
+receipt signer key.
 
-- **Schema validation:** Receipt structure matches the expected format.
-- **Hash verification:** Content hashes match the actual inputs and outputs (tamper detection).
-- **Signature verification:** Receipt was signed by a known key (authenticity).
-- **Chain verification:** Constitution was signed, and any approvals are cryptographically bound.
+The general SDK also supports chain verification. Supply the trusted
+constitution and approver keys if you need to validate both signatures.
 
 ```bash
-# Verify receipt integrity
-sanna verify receipt.json
-
-# Verify with signature check
-sanna verify receipt.json --public-key <key-id>.pub
-
-# Full chain: receipt + constitution + approval
-sanna verify receipt.json \
+sanna verify receipt.json --strict --public-key /path/to/issuer.pub \
   --constitution constitution.yaml \
-  --constitution-public-key <key-id>.pub
-
-# Evidence bundle (self-contained zip)
-sanna bundle-create \
-  --receipt receipt.json \
-  --constitution constitution.yaml \
-  --public-key <key-id>.pub \
-  --output evidence.zip
-
-sanna bundle-verify evidence.zip
+  --constitution-public-key /path/to/author.pub \
+  --approver-public-key /path/to/approver.pub
 ```
 
-No network. No API keys. No vendor dependency.
+To verify an evidence bundle against an external trust anchor, supply a file
+of trusted key IDs. With no trust anchor, bundle verification checks internal
+consistency only.
 
-## Enterprise Features
+```bash
+sanna bundle-verify evidence.zip --trusted-key-ids trusted-key-ids.txt
+```
 
-- **DMARC-style adoption**: Start with `log` enforcement (observe), move to `warn` (escalate), then `halt` (enforce).
-- **Ed25519 cryptographic signatures**: Constitutions, receipts, and approval records are independently signed and verifiable.
+## Governance and audit tools
+
+- **Enforcement levels** let you record, warn about, or halt a policy violation.
+- **Ed25519 signatures** support independent verification of signed constitutions, receipts, and approvals with their respective public keys.
 - **Offline verification**: No platform dependency. Verify receipts with a public key and the CLI.
 - **Evidence bundles**: Self-contained zip archives with receipt, constitution, and public keys for auditors.
 - **Drift analytics**: Per-agent failure-rate trending with linear regression and breach projection. See [docs/drift-reports.md](https://github.com/sanna-ai/sanna/blob/main/docs/drift-reports.md).
@@ -522,9 +579,8 @@ No network. No API keys. No vendor dependency.
 
 ## Security
 
-- **Ed25519 cryptographic signatures**: Constitutions, receipts, and approval records are independently signed and verifiable offline.
 - **Prompt injection isolation**: Evaluator prompts use trust separation -- trusted policy rules are isolated from untrusted agent content to mitigate prompt injection risks through trust separation and input escaping. Untrusted content is wrapped in `<audit>` tags with XML entity escaping.
-- **Atomic file writes**: All file operations use symlink-protected atomic writes (`O_NOFOLLOW`, `O_EXCL`, `fsync`, `os.replace()`).
+- **Atomic writes** use the SDK's safe file-writing helper, which rejects symlink targets.
 - **SQLite hardening**: Receipt stores validate file ownership, enforce 0o600 permissions, and reject symlinks.
 - **Signature structure validation**: Enforcement points validate Ed25519 base64 encoding and 64-byte signature length, rejecting whitespace, junk, and placeholder strings.
 
@@ -532,8 +588,8 @@ No network. No API keys. No vendor dependency.
 
 - **Signing**: Ed25519 over canonical JSON (RFC 8785-style deterministic serialization)
 - **Hashing**: SHA-256 for all content hashes, fingerprints, and key IDs
-- **Canonicalization**: Sorted keys, NFC Unicode normalization, integer-only numerics (no floats in signed content)
-- **Fingerprinting**: 14 pipe-delimited fields hashed with SHA-256; 16-hex truncation for display, 64-hex for full fingerprint
+- **Canonicalization** follows the receipt's supported canonicalization profile. The canonical profile sorts object keys in UTF-8 order. The verifier also supports historical TypeScript receipts that use UTF-16 key order.
+- **Fingerprinting** uses a field list selected by `checks_version`. The verifier checks the full 64-character hexadecimal fingerprint when required by the supported receipt format.
 
 See the [specification](https://github.com/sanna-ai/sanna-protocol/blob/main/spec/sanna-specification-v1.5.md) for full cryptographic construction details.
 
@@ -541,7 +597,7 @@ See the [specification](https://github.com/sanna-ai/sanna-protocol/blob/main/spe
 
 **Defends against:**
 - Tampering with stored receipts (detected via fingerprint and signature verification)
-- Unverifiable governance claims (receipts are cryptographically signed attestations)
+- Impersonation of a receipt signer, when verification uses that signer's trusted public key
 - Substitution of receipts across contexts (receipts are cryptographically bound to specific inputs, outputs, and correlation IDs; verifiers should enforce timestamp and correlation expectations)
 - Unauthorized tool execution (constitution enforcement blocks or escalates disallowed actions)
 
@@ -571,17 +627,18 @@ pip install "sanna[otel]"
 
 See [docs/otel-integration.md](https://github.com/sanna-ai/sanna/blob/main/docs/otel-integration.md) for configuration and signal reference.
 
-## Install
+## Install the general SDK
+
+Use the [staging instructions](#stage-the-sanna-160-receipt-verifier) for the opt-in 1.6.0 verifier.
 
 ```bash
 pip install sanna                # Core library (Python 3.10+)
-pip install sanna[mcp]           # MCP server + gateway
+pip install "sanna[mcp]"         # MCP server + gateway
 pip install sanna[otel]          # OpenTelemetry bridge
 ```
 
-The base install contains the library and the reader/verifier CLIs. Gateway-only
-dependencies (`mcp`, `filelock`) come with the `[mcp]` extra, so install
-`sanna[mcp]` to run `sanna-gateway` / `sanna gateway`.
+The SDK includes the Python library and verification commands. Install the
+`mcp` extra to run the MCP server or gateway.
 
 ## Development
 
