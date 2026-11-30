@@ -10,6 +10,7 @@
 - Strict receipt-set verification authenticates every member with the requested trust options and rejects duplicate receipt IDs. AARM R5 distinguishes authenticated, unsigned and unevaluated evidence.
 - Bundle verification identifies exact policy revisions, historical hash-only references and unchecked runtime claims. Strict anchored verification of a current exact approval requires an authenticated approver. Results identify shared signing keys.
 - Receipt verification supports historical TypeScript Unicode ordering, full gateway tool-input commitments under both recorded formats, and declared hashes-only interceptor evidence. Partial evidence reports which content could be checked.
+- The bundled receipt schema now accepts `tool_version: "sanna-ts/1.0.0"`, the default written by the published TypeScript SDK 1.0.0. It is accepted only with `spec_version` `"1.1"` and `checks_version` `"6"`. Such receipts are verified from their original signed bytes. Previously the verifier rejected them at the schema stage (exit 2). The bare-semver rule is unchanged for every other value and profile. The schema mirrors protocol §2.1.
 
 ### Writing and rollout
 

@@ -31,8 +31,11 @@
     },
     "tool_version": {
       "type": "string",
-      "description": "Tool version that generated this receipt",
-      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "description": "Bare semver of the tool that generated this receipt. Sole historical exception: \"sanna-ts/1.0.0\", the default written by the published TypeScript SDK 1.0.0, admitted only with spec_version \"1.1\" and checks_version \"6\" (top-level dependentSchemas). Spec Section 2.1.",
+      "anyOf": [
+        {"pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
+        {"const": "sanna-ts/1.0.0"}
+      ],
       "examples": ["0.13.0"]
     },
     "checks_version": {
@@ -544,6 +547,22 @@
     }
   },
   "additionalProperties": false,
+  "dependentSchemas": {
+    "tool_version": {
+      "$comment": "Historical profile binding for the published TypeScript SDK 1.0.0 default tool_version \"sanna-ts/1.0.0\": admitted only on its exact spec_version=1.1 / checks_version=6 profile. Every other receipt keeps the bare-semver tool_version rule. Kept outside allOf so it does not change readers that compile only the allOf conditionals. Spec Section 2.1.",
+      "if": {
+        "properties": {"tool_version": {"const": "sanna-ts/1.0.0"}},
+        "required": ["tool_version"]
+      },
+      "then": {
+        "required": ["spec_version", "checks_version"],
+        "properties": {
+          "spec_version": {"const": "1.1"},
+          "checks_version": {"const": "6"}
+        }
+      }
+    }
+  },
   "allOf": [
     {
       "$comment": "Cross-field consistency (v1.3+): enforcement.action=halted requires status=FAIL. Spec Section 4.6.",
