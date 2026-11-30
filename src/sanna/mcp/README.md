@@ -1,27 +1,35 @@
 # Sanna MCP Server
 
-Model Context Protocol (MCP) server that exposes Sanna's governance capabilities as tools for Claude Desktop, Cursor, and other MCP-compatible clients.
+The Model Context Protocol (MCP) server provides governance tools to clients
+such as Claude Desktop and Cursor. Use the
+[1.6.0 verifier staging runbook](https://github.com/sanna-ai/sanna-ts/blob/98b009a7b273b98ecc99636c450f31024648d79f/docs/verifier-first-staging.md)
+if you need a dedicated service to authenticate a single signed receipt.
 
-## Installation
+## Install the MCP server
+
+Install the extra in a general SDK environment.
 
 ```bash
-pip install sanna[mcp]
+pip install "sanna[mcp]"
 ```
 
-## Usage
+## Launch the server from an MCP client
 
 ```bash
 sanna-mcp                    # via entry point
 python -m sanna.mcp           # via module
 ```
 
-The server uses stdio transport and is designed to be launched by an MCP client (not run standalone).
+Configure your MCP client to start the server using standard input and output.
 
 ## Tools
 
 ### `sanna_verify_receipt`
 
-Verify a Sanna reasoning receipt offline. Checks schema validity, fingerprint integrity, content hashes, and status consistency.
+Check the receipt's schema, fingerprint, content hashes, and status
+consistency offline. The tool has no trusted-key parameter. A `valid` result
+reports the integrity checks. For signer authentication, use
+`sanna-verify --strict --public-key` as shown in the staging runbook.
 
 **Input:** `receipt_json` (string) — JSON string of the receipt to verify.
 
@@ -29,15 +37,19 @@ Verify a Sanna reasoning receipt offline. Checks schema validity, fingerprint in
 
 ### `sanna_generate_receipt`
 
-Generate a receipt from a query/context/response triple. When `constitution_path` is provided, the constitution's invariants drive which checks run (C1-C5) and at what enforcement level.
+Generate a receipt from a query, context, and response. When you supply a
+constitution, its invariants determine the coherence checks and enforcement
+levels. The tool requires a verified constitution signature by default when
+you supply a constitution.
 
 **Input:**
 - `query` (string) — User query
 - `context` (string) — Retrieved context
 - `response` (string) — Agent response
-- `constitution_path` (string, optional) — Path to signed constitution YAML
+- `constitution_path` (string, optional) — Path to the signed constitution YAML file
+- `constitution_public_key_path` (string, optional) — Path to the trusted public key for the constitution signer
 
-**Output:** JSON receipt with check results, fingerprint, and provenance.
+**Output:** A JSON receipt with check results, fingerprint, and provenance.
 
 ### `sanna_list_checks`
 
@@ -52,13 +64,13 @@ List all C1-C5 coherence checks with descriptions, invariant mappings, severity 
 Evaluate whether an action is permitted under a constitution's authority boundaries. Returns halt/allow/escalate decision with reason and boundary type.
 
 **Input:**
-- `action` (string) — Action name to evaluate (e.g., "send_email")
-- `params` (object, optional) — Action parameters
-- `constitution_path` (string) — Path to constitution YAML with authority_boundaries
+- `action_name` (string) — Name of the action, for example `send_email`
+- `action_params` (object) — Parameters of the action, or `{}` for an action with no parameters
+- `constitution_path` (string) — Path to the constitution YAML file
 
 **Output:** JSON with `decision`, `reason`, `boundary_type`, optional `escalation_target`.
 
-## Claude Desktop Configuration
+## Configure Claude Desktop
 
 Add to your Claude Desktop `claude_desktop_config.json`:
 
@@ -73,14 +85,15 @@ Add to your Claude Desktop `claude_desktop_config.json`:
 }
 ```
 
-See [examples/CLAUDE_DESKTOP_SETUP.md](../../../examples/CLAUDE_DESKTOP_SETUP.md) for detailed setup instructions.
+See the [Claude Desktop setup guide](../../../examples/CLAUDE_DESKTOP_SETUP.md).
 
-## Constitution-Driven Enforcement
+## Apply constitution rules
 
-When a constitution path is provided to `sanna_generate_receipt` or `sanna_evaluate_action`, the constitution's rules drive enforcement:
+The tools use different parts of the constitution.
 
 - **Invariants** determine which C1-C5 checks run and at what level (halt/warn/log)
 - **Authority boundaries** determine which actions are allowed, halted, or escalated
 - **Trusted sources** affect C1 context contradiction evaluation
 
-All decisions are recorded in the receipt for offline verification.
+`sanna_evaluate_action` returns the authority decision.
+`sanna_generate_receipt` returns the receipt for the checks it runs.
